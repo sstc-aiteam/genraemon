@@ -3,8 +3,9 @@ name: storyboard-image
 description: |
   依據 storyboard-design.md 輸出的分鏡腳本，呼叫圖片生成 API 自動生成分鏡圖卡。
   預設使用 gemini-3.1-flash-image（Google Gemini），亦支援 gpt-image-2（OpenAI）作為備選。
-  每張圖卡含標題與對應畫面，畫風、色調、主角於全局一致。生成後以 Vision 模型驗證繁體中文，
-  最終輸出個別分鏡 JPEG 與完整 N-Grid 拼接圖。
+  每張圖卡含標題與對應畫面，畫風、色調、主角於全局一致；跨分鏡重複出現的角色/物品會自動建立
+  一致性基準圖（character_bible.json），確保臉部、服裝、物件外觀不因每格各自生成而跑掉。
+  生成後以 Vision 模型驗證繁體中文，最終輸出個別分鏡 JPEG 與完整 N-Grid 拼接圖。
 
   當使用者說「生成分鏡圖」、「畫分鏡」、「產生圖卡」、「storyboard image」、「把分鏡腳本畫出來」，
   或在完成 storyboard-design 後要求視覺化呈現，務必使用此技能。
@@ -104,6 +105,13 @@ else:
   - 編號與標題（`## 分鏡 N｜標題`）
   - 畫面構圖（`**🎨 畫面構圖**` 後的段落）
   - 重點動作（`**🎬 重點動作**` 後的段落）
+- **跨分鏡重複出現的角色／關鍵物品清單**（用於 Step 3.5 建立一致性基準圖）：
+  掃描所有分鏡的「畫面構圖」與「重點動作」，找出被提及 **2 次以上**的具名角色或關鍵道具
+  （例如「工程師小陳」「AI 助手機器人」「核心感測器裝置」），記錄：
+  - 名稱（供後續分鏡資料中以 `characters` 欄位引用）
+  - 出現的分鏡編號列表
+  - 最初出現時的外觀描述文字（供建立基準圖使用）
+  僅出現 1 次的角色/物品不需要基準圖，維持原有純文字描述即可。
 
 若對話中找不到分鏡腳本，提示使用者：
 > 「請先執行分鏡腳本設計（storyboard-design），再生成圖卡。」
@@ -138,7 +146,7 @@ else:
 ```
 [ART_STYLE] semi-realistic sci-fi HUD tech aesthetic (依上表判斷該分鏡模式，避免 flat/cartoon/2D vector 用詞)
 [COLOR_PALETTE] consistent warm/cool palette (derived from topic — education: blue/orange; business: navy/gold; story: earthy tones)
-[CHARACTER] same protagonist design across all frames if applicable
+[CHARACTER] same protagonist design across all frames if applicable (when recurring characters/objects are detected, Step 3.5 builds dedicated consistency-anchor reference images that are attached per-scene in addition to this text description — see Step 3.5)
 [TEXT_LANGUAGE] all visible text labels must be written in Traditional Chinese characters (繁體中文), never Simplified Chinese
 [COMPOSITION] image-dominant layout, minimal text overlay, clear visual hierarchy
 [TEXT_STYLE] any text rendered inside the image must be short title/label words only (2-6 characters per label), large and legible; never render descriptive sentences, captions, or small-font paragraphs inside the image — narration and detailed description belong only in the storyboard script text, not on the image itself
@@ -151,6 +159,57 @@ else:
 **禁止**在圖片中生成敘述性的完整句子或小字體說明文字，詳細描述只存在於分鏡腳本文字中，不得畫入圖面。
 若該分鏡附有參考照片，另外附加一段指示：「以參考照片為場景、構圖與物件位置基礎，真實感優先，HUD 僅作為疊加層，不得將整個場景重繪成插畫」；
 若該分鏡沒有參考照片，則附加「維持半寫實科技渲染，避免扁平插畫/漫畫感」的提示。
+
+---
+
+### Step 3.5：建立角色／物品一致性基準圖（Character & Object Consistency Anchors）
+
+**目的：** 文字描述（如 `[CHARACTER] same protagonist design across all frames`）無法保證模型
+每次生成時畫出相同的臉部特徵、服裝顏色與物件外觀比例。本步驟為每個跨分鏡重複出現的角色／
+關鍵物品建立一張**基準參考圖**，之後每個出現該角色/物品的分鏡都會把此基準圖一併作為
+image+text 條件輸入，讓模型「照著畫」而不是每次重新詮釋。
+
+**檢查是否已有基準圖庫：** 先確認共用 storyboard 資料夾內是否存在 `character_bible.json`。
+若存在（可能是先前執行已建立，或待其他分鏡技能共用），直接讀取並沿用其中的 `characters`
+清單與 `ref_image` 路徑，**不重新生成**，以維持跨多次執行、跨多次重繪分鏡的一致性。
+
+**若不存在，依下列規則為 Step 2 整理出的清單逐一建立：**
+
+1. **優先使用使用者提供的實景參考照片**：若該角色/物品在任一分鏡的 `references` 中已有
+   對應的實景照片，直接以該照片作為基準圖（最高保真度，不需另外生成）。
+2. **否則生成一張專屬基準圖**：以該角色/物品的外觀描述（翻譯為英文）呼叫圖片生成 API，
+   套用與 Step 3 相同的 ART_STYLE／COLOR_PALETTE，但背景改為簡潔中性背景
+   （`plain neutral studio background, single consistent pose, front-facing, full body or full object clearly visible, no text, no HUD overlay, no other characters`），
+   確保基準圖只聚焦在角色/物品本身的外觀特徵，不受場景干擾。
+3. 將基準圖存至共用資料夾內的 `character_refs/` 子資料夾，檔名以角色/物品的英文代稱命名
+   （如 `character_refs/engineer_chen.jpg`、`character_refs/ai_robot.jpg`）。
+
+**寫入 `character_bible.json`**（存於共用 storyboard 資料夾根目錄）：
+```json
+{
+  "characters": [
+    {
+      "name": "工程師小陳",
+      "description": "Young male engineer, short black hair, navy blue uniform with ID badge, confident posture",
+      "ref_image": "character_refs/engineer_chen.jpg",
+      "source": "generated"
+    },
+    {
+      "name": "AI助手機器人",
+      "description": "Compact white-and-blue spherical robot assistant with a single glowing cyan optical sensor",
+      "ref_image": "character_refs/ai_robot.jpg",
+      "source": "user_photo"
+    }
+  ]
+}
+```
+
+- `source` 為 `"user_photo"` 表示基準圖取自使用者提供的實景照片；`"generated"` 表示由本技能生成。
+- 每個分鏡資料的 `characters` 欄位（見 Step 5）以此處的 `name` 引用對應基準圖；Step 4 腳本
+  會在生成該分鏡時自動把對應的 `ref_image` 併入 image+text 條件輸入。
+- 若清單中沒有任何重複出現的角色/物品（例如每個分鏡都是獨立場景），可跳過本步驟，
+  不建立 `character_bible.json`；Step 4 腳本偵測不到此檔案時會自動退回純文字一致性描述
+  （僅靠 `[CHARACTER]` 欄位），不影響既有功能。
 
 ---
 
@@ -290,6 +349,46 @@ CONCEPT_STYLE_NOTE = (
     "in the project's art style described above."
 )
 
+# --- Character/object consistency anchors: load character_bible.json produced in
+# Step 3.5 (shared across storyboard-image reruns, same spirit as storyboard_style.json
+# above). Maps a recurring character/object name to its anchor reference image, so the
+# same face/prop design is attached as image+text conditioning to every scene that
+# mentions it, instead of being re-interpreted per frame from text alone. ---
+CHARACTER_BIBLE_PATH = Path("character_bible.json")
+CHARACTER_REFS = {}
+if CHARACTER_BIBLE_PATH.exists():
+    try:
+        bible = json.loads(CHARACTER_BIBLE_PATH.read_text(encoding="utf-8"))
+        for entry in bible.get("characters", []):
+            ref_path = Path(entry["ref_image"])
+            if ref_path.exists():
+                CHARACTER_REFS[entry["name"]] = entry
+            else:
+                print(f"  [WARN] Character ref image missing, skipping: {ref_path}")
+        if CHARACTER_REFS:
+            print(f"[Character] Loaded {len(CHARACTER_REFS)} consistency anchor(s) from character_bible.json")
+    except Exception as e:
+        print(f"  [WARN] Failed to load character_bible.json ({e}), skipping character anchors")
+else:
+    print("  [WARN] character_bible.json not found. Run Step 3.5 first for consistent "
+          "character/object appearance across frames. Falling back to text-only "
+          "[CHARACTER] description.")
+
+
+def build_character_instruction(scene):
+    names = scene.get("characters", [])
+    resolved = [CHARACTER_REFS[n] for n in names if n in CHARACTER_REFS]
+    if not resolved:
+        return ""
+    descs = "; ".join(f"{c['name']} ({c['description']})" for c in resolved)
+    return (
+        f" The following character(s)/object(s) must keep EXACTLY the same face, "
+        f"clothing, colors, proportions and distinguishing features as shown in "
+        f"their attached reference image(s): {descs}. Do not redesign, restyle, or "
+        f"reinterpret their appearance -- only change their pose and context to fit "
+        f"this scene."
+    )
+
 
 def build_prompt(scene):
     text = (
@@ -301,6 +400,7 @@ def build_prompt(scene):
         f"keep it to a short title word (2-6 characters), never a descriptive sentence "
         f"or small-font caption."
     )
+    text += build_character_instruction(scene)
     if scene.get("references"):
         text += REFERENCE_INSTRUCTION
     else:
@@ -325,6 +425,8 @@ def extract_inline_image_bytes(response):
 
 # --- 分鏡資料（由技能自動填入） ---
 # "references": 該分鏡構圖中標註的實景參考照片絕對路徑列表；無參考照片則給 []
+# "characters": 該分鏡出現的角色/物品名稱列表，須對應 character_bible.json 裡的 "name"；
+#               無重複出現的角色/物品則給 []
 TOPIC = "{TOPIC}"
 STORYBOARDS = {STORYBOARDS_JSON}
 
@@ -356,13 +458,23 @@ def get_font(size):
 # entry point for passing reference photos (image+text conditioning).
 def generate_frame(index, title, scene, retry=0):
     prompt = build_prompt(scene)
-    ref_paths = [Path(p) for p in scene.get("references", [])]
-    ref_paths = [p for p in ref_paths if p.exists()]
+
+    # Character/object anchors first, so the model locks onto their fixed design
+    # before blending in the scene's own background reference photo(s), if any.
+    character_ref_paths = [
+        Path(CHARACTER_REFS[n]["ref_image"])
+        for n in scene.get("characters", [])
+        if n in CHARACTER_REFS
+    ]
+    scene_ref_paths = [Path(p) for p in scene.get("references", [])]
     for missing in scene.get("references", []):
         if not Path(missing).exists():
             print(f"  [WARN] Reference image not found, skipping: {missing}")
+    ref_paths = character_ref_paths + [p for p in scene_ref_paths if p.exists()]
 
     print(f"[Frame {index}] Generating (attempt {retry + 1}/{MAX_RETRY}): {title}")
+    if character_ref_paths:
+        print(f"  [INFO] {len(character_ref_paths)} character/object consistency anchor(s) attached")
     if ref_paths:
         print(f"  [INFO] image+text mode, {len(ref_paths)} reference image(s)")
     else:
@@ -567,6 +679,7 @@ def main():
                 "engine": ENGINE,
                 "model": model_name,
                 "has_reference": bool(sb.get("references")),
+                "has_characters": bool(sb.get("characters")),
                 "attempts": len(verification_history),
                 "verification_history": verification_history,
                 "success": False,
@@ -599,6 +712,7 @@ def main():
             "engine": ENGINE,
             "model": model_name,
             "has_reference": bool(sb.get("references")),
+            "has_characters": bool(sb.get("characters")),
             "attempts": len(verification_history),
             "verification_history": verification_history,
             "success": verification_history[-1] == "PASS",
@@ -652,7 +766,8 @@ if __name__ == "__main__":
     "title": "開場引導",
     "composition": "（畫面構圖英文翻譯）",
     "action": "（重點動作英文翻譯）",
-    "references": []
+    "references": [],
+    "characters": ["工程師小陳"]
   },
   {
     "index": 3,
@@ -662,7 +777,8 @@ if __name__ == "__main__":
     "references": [
       "C:/path/to/reference_photo_1.jpg",
       "C:/path/to/reference_photo_2.jpg"
-    ]
+    ],
+    "characters": ["工程師小陳", "AI助手機器人"]
   },
   ...
 ]
@@ -672,6 +788,9 @@ if __name__ == "__main__":
 > `references`：若該分鏡的「畫面構圖」文字中標註了實景參考照片路徑（如「參考 "xxx.jpg"」），將這些路徑（絕對路徑）填入此陣列；
 > 沒有參考照片的分鏡填 `[]`。有 `references` 的分鏡會以 image+text 條件生成（保留參考照片的真實場景與構圖），
 > 沒有的分鏡則以純文字 prompt 生成——兩者的 ART_STYLE 差異見 Step 3。
+> `characters`：若該分鏡出現了 Step 3.5 建立的任一角色/物品，將其 `name`（須與 `character_bible.json`
+> 中的 `name` 完全一致）填入此陣列；沒有重複出現角色/物品的分鏡填 `[]`。有 `characters` 的分鏡會把對應的
+> 基準圖一併作為 image+text 條件輸入，強制模型維持相同外觀（見 Step 3.5）。
 
 執行腳本（`generate_storyboard.py` 位於共用 storyboard 資料夾內，例如 `storyboard/`、`storyboard001/`）：
 
@@ -704,6 +823,8 @@ python storyboard/generate_storyboard.py
 | `frame_02_標題.jpg` | 第 2 個分鏡圖卡（含標題列） |
 | … | … |
 | `storyboard_grid_Nframes.jpg` | N 個分鏡拼接的完整總覽圖 |
+| `character_bible.json` | **角色/物品一致性基準清單**（Step 3.5 產出，若有跨分鏡重複角色/物品才會存在） |
+| `character_refs/` | 基準圖資料夾，內含每個角色/物品的 `.jpg` 基準參考圖 |
 | `generation_log.jsonl` | **生成紀錄**，每個分鏡一行 JSON，另含每次執行的總結行；採 append 模式累積歷史，供後續查核與統計（詳見下方「生成紀錄 Log」章節） |
 
 Grid 排列規則：**由上到下、由左至右**，每列 3 張（3、6、9、12、15 張均適配）。
@@ -726,7 +847,8 @@ storyboard 資料夾內的 `generation_log.jsonl`——每行一筆 JSON，不�
 | `frame_title` | 分鏡標題 |
 | `engine` | 使用的引擎（`gemini` 或 `openai`） |
 | `model` | 實際呼叫的模型名稱（`gemini-3.1-flash-image` 或 `gpt-image-2`） |
-| `has_reference` | 該分鏡是否附有參考照片（image+text 條件生成） |
+| `has_reference` | 該分鏡是否附有場景參考照片（image+text 條件生成） |
+| `has_characters` | 該分鏡是否附有角色/物品一致性基準圖（來自 `character_bible.json`） |
 | `attempts` | 本分鏡實際嘗試次數（含生成失敗與驗證失敗的重試，上限 `MAX_RETRY`=3） |
 | `verification_history` | 每次嘗試的結果列表，依序為 `PASS`／`FAIL`（繁中驗證未通過）／`ERROR`（生成本身失敗） |
 | `success` | 最終是否成功（最後一次嘗試通過繁中驗證），`false` 代表該分鏡被跳過或以失敗圖代替 |
@@ -776,6 +898,7 @@ storyboard 資料夾內的 `generation_log.jsonl`——每行一筆 JSON，不�
 |---|---|
 | 設計系統優先 | 優先讀取共用資料夾內的 `storyboard_style.json`（storyboard-style 技能輸出），與 storyboard-video 共用同一份 GLOBAL_STYLE／色票／標題樣式；找不到才退回本技能的局部判斷 |
 | 全局風格一致 | 所有分鏡使用相同 GLOBAL_STYLE 前綴，確保畫風、色調統一 |
+| 角色/物品一致性 | 跨分鏡重複出現的角色/物品，於 Step 3.5 建立 `character_bible.json` + 基準圖；該分鏡標記 `characters` 後，基準圖會作為 image+text 條件輸入並在 prompt 中明確要求「維持與基準圖完全相同的臉部/服裝/顏色/比例」，避免每格各自重新詮釋外觀 |
 | 參考照片保真 | 有 `references` 的分鏡以 image+text 條件生成；當設計系統為 `semi_realistic_hud` 家族時，prompt 禁用 `flat`/`cartoon`/`2D vector` 等字眼，避免真實場景被重畫成扁平插畫，確保與參考照片的場景/構圖/物件一致 |
 | 標題不遮圖 | 標題列附加於圖片上方，不覆蓋畫面內容 |
 | 旁白不入圖 | Prompt 明確要求 no narration text，旁白僅存於腳本文字 |
@@ -795,6 +918,7 @@ storyboard 資料夾內的 `generation_log.jsonl`——每行一筆 JSON，不�
 |---|---|
 | API Key 無效 | 停止並提示使用者重新提供 |
 | 分鏡腳本不存在 | 提示先執行 storyboard-design |
+| 角色/物品基準圖生成失敗 | 印出警告，該角色/物品不寫入 `character_bible.json`，對應分鏡自動退回純文字 `[CHARACTER]` 描述繼續生成，不中斷流程 |
 | 圖片生成 API 失敗 | 印出錯誤訊息，跳過該分鏡，繼續處理其餘分鏡；該分鏡於 `generation_log.jsonl` 中記為 `success: false`，`error` 欄位記錄錯誤訊息 |
 | 驗證 3 次仍失敗 | 使用第 3 次生成的圖，並在終端機警告；`generation_log.jsonl` 中該分鏡 `success: false`，`verification_history` 記錄每次嘗試結果 |
 | 字型找不到 | 退回 PIL 預設字型，不中斷流程 |
@@ -812,5 +936,12 @@ storyboard 資料夾內的 `generation_log.jsonl`——每行一筆 JSON，不�
 額外提醒使用者：
 > 「這次圖卡是用本技能內建的風格判斷生成的。若接下來要生成 storyboard-video 影片，
 > 建議先執行 storyboard-style 技能建立共用設計系統，避免圖卡與影片風格不一致。」
+
+若本次有建立或沿用 `character_bible.json`（即腳本中偵測到跨分鏡重複出現的角色/物品），
+額外提醒使用者：
+> 「本次已為重複出現的角色/物品（{角色/物品名稱列表}）建立一致性基準圖
+> （`character_bible.json` + `character_refs/`），後續重新生成或補拍分鏡時會自動沿用，
+> 以維持外觀一致。若基準圖本身畫得不理想，可刪除 `character_bible.json` 讓下次執行重新生成，
+> 或直接替換 `character_refs/` 內對應的圖片檔案。」
 
 保留 `generate_storyboard.py` 於共用 storyboard 資料夾內，方便使用者日後修改參數後重新執行。
