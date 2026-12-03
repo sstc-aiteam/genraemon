@@ -166,6 +166,7 @@ import re
 import json
 import base64
 import time
+import datetime
 from io import BytesIO
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
@@ -197,6 +198,18 @@ else:
     sys.exit(1)
 
 MAX_RETRY = 3
+
+# --- 生成紀錄 Log：每次執行以 append 方式寫入 generation_log.jsonl，記錄每個分鏡的
+# 時間、引擎/模型、是否附參考照片、重試次數、繁中驗證結果、成功與否與輸出檔名，
+# 方便後續查核與統計。採 append 模式，不會覆蓋先前執行留下的歷史紀錄。 ---
+LOG_PATH = Path("generation_log.jsonl")
+
+
+def append_log(record: dict):
+    record = {"timestamp": datetime.datetime.now().isoformat(timespec="seconds"), **record}
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
 
 # --- Design system: load storyboard_style.json produced by the storyboard-style
 # skill (single source of truth shared with storyboard-video). Falls back to the
@@ -508,8 +521,11 @@ def build_grid(images, cols=3):
 
 # --- 主流程 ---
 def main():
+    run_started = time.time()
     framed_images = []
     total = len(STORYBOARDS)
+    frame_results = []
+    model_name = "gemini-3.1-flash-image" if ENGINE == "gemini" else "gpt-image-2"
 
     for sb in STORYBOARDS:
         idx = sb["index"]
@@ -517,19 +533,49 @@ def main():
 
         img = None
         candidate = None
+        verification_history = []
+        last_error = None
         for attempt in range(MAX_RETRY):
-            candidate = generate_frame(idx, title, sb, retry=attempt)
+            try:
+                candidate = generate_frame(idx, title, sb, retry=attempt)
+            except Exception as e:
+                last_error = str(e)
+                print(f"[Frame {idx}] Generation failed (attempt {attempt + 1}/{MAX_RETRY}): {e}")
+                verification_history.append("ERROR")
+                continue
+
             print(f"[Frame {idx}] Verifying Traditional Chinese text...")
             if verify_traditional_chinese(candidate):
                 print(f"[Frame {idx}] Verification PASSED.")
+                verification_history.append("PASS")
                 img = candidate
                 break
             else:
                 print(f"[Frame {idx}] Verification FAILED (attempt {attempt + 1}). Retrying...")
+                verification_history.append("FAIL")
 
-        if img is None:
+        if img is None and candidate is not None:
             print(f"[Frame {idx}] Max retries reached. Using last generated image.")
             img = candidate
+
+        if img is None:
+            print(f"[Frame {idx}] All {MAX_RETRY} attempts failed. Skipping this frame.")
+            append_log({
+                "run_topic": TOPIC,
+                "frame_index": idx,
+                "frame_title": title,
+                "engine": ENGINE,
+                "model": model_name,
+                "has_reference": bool(sb.get("references")),
+                "attempts": len(verification_history),
+                "verification_history": verification_history,
+                "success": False,
+                "panel_file": None,
+                "titled_file": None,
+                "error": last_error,
+            })
+            frame_results.append({"index": idx, "success": False})
+            continue
 
         # Clean panel (no title bar): this is the file downstream storyboard-video
         # consumes as the image-to-video reference. A title bar must NOT be baked
@@ -545,15 +591,45 @@ def main():
         out_path = OUTPUT_DIR / f"frame_{idx:02d}_{title}.jpg"
         img_titled.save(out_path, format="JPEG", quality=92)
         print(f"[Frame {idx}] Saved titled frame: {out_path}")
+
+        append_log({
+            "run_topic": TOPIC,
+            "frame_index": idx,
+            "frame_title": title,
+            "engine": ENGINE,
+            "model": model_name,
+            "has_reference": bool(sb.get("references")),
+            "attempts": len(verification_history),
+            "verification_history": verification_history,
+            "success": verification_history[-1] == "PASS",
+            "panel_file": panel_path.name,
+            "titled_file": out_path.name,
+            "error": last_error,
+        })
+        frame_results.append({"index": idx, "success": True})
         time.sleep(1)
 
     # 拼接 Grid
     cols = 3
-    grid_img = build_grid(framed_images, cols=cols)
-    grid_path = OUTPUT_DIR / f"storyboard_grid_{total}frames.jpg"
-    grid_img.save(grid_path, format="JPEG", quality=92)
-    print(f"[Grid] Saved: {grid_path}")
-    print(f"[Done] All {total} frames generated. Output directory: {OUTPUT_DIR.resolve()}")
+    grid_path = None
+    if framed_images:
+        grid_img = build_grid(framed_images, cols=cols)
+        grid_path = OUTPUT_DIR / f"storyboard_grid_{total}frames.jpg"
+        grid_img.save(grid_path, format="JPEG", quality=92)
+        print(f"[Grid] Saved: {grid_path}")
+
+    succeeded = sum(1 for r in frame_results if r["success"])
+    append_log({
+        "run_topic": TOPIC,
+        "event": "run_summary",
+        "total_frames": total,
+        "succeeded": succeeded,
+        "failed": total - succeeded,
+        "elapsed_seconds": round(time.time() - run_started, 1),
+        "grid_file": grid_path.name if grid_path else None,
+    })
+    print(f"[Done] {succeeded}/{total} frames generated. Output directory: {OUTPUT_DIR.resolve()}")
+    print(f"[Log] Generation log appended to: {LOG_PATH.resolve()}")
 
 
 if __name__ == "__main__":
@@ -628,8 +704,47 @@ python storyboard/generate_storyboard.py
 | `frame_02_標題.jpg` | 第 2 個分鏡圖卡（含標題列） |
 | … | … |
 | `storyboard_grid_Nframes.jpg` | N 個分鏡拼接的完整總覽圖 |
+| `generation_log.jsonl` | **生成紀錄**，每個分鏡一行 JSON，另含每次執行的總結行；採 append 模式累積歷史，供後續查核與統計（詳見下方「生成紀錄 Log」章節） |
 
 Grid 排列規則：**由上到下、由左至右**，每列 3 張（3、6、9、12、15 張均適配）。
+
+---
+
+### 生成紀錄 Log（generation_log.jsonl）
+
+每次執行腳本時，`generate_storyboard.py` 會以**附加（append）**方式將紀錄寫入共用
+storyboard 資料夾內的 `generation_log.jsonl`——每行一筆 JSON，不會覆蓋先前執行留下的
+歷史，方便跨多次執行查核與統計（例如哪個分鏡最常驗證失敗、哪次執行耗時最長）。
+
+**每個分鏡一行，欄位如下：**
+
+| 欄位 | 說明 |
+|---|---|
+| `timestamp` | 該分鏡完成處理的時間（ISO 8601，本機時間） |
+| `run_topic` | 本次執行的主題（對應分鏡腳本 `TOPIC`） |
+| `frame_index` | 分鏡編號 |
+| `frame_title` | 分鏡標題 |
+| `engine` | 使用的引擎（`gemini` 或 `openai`） |
+| `model` | 實際呼叫的模型名稱（`gemini-3.1-flash-image` 或 `gpt-image-2`） |
+| `has_reference` | 該分鏡是否附有參考照片（image+text 條件生成） |
+| `attempts` | 本分鏡實際嘗試次數（含生成失敗與驗證失敗的重試，上限 `MAX_RETRY`=3） |
+| `verification_history` | 每次嘗試的結果列表，依序為 `PASS`／`FAIL`（繁中驗證未通過）／`ERROR`（生成本身失敗） |
+| `success` | 最終是否成功（最後一次嘗試通過繁中驗證），`false` 代表該分鏡被跳過或以失敗圖代替 |
+| `panel_file` | 輸出的乾淨圖卡檔名（`storyboard_panel_XX.jpg`），全部嘗試失敗時為 `null` |
+| `titled_file` | 輸出的含標題圖卡檔名（`frame_XX_標題.jpg`），全部嘗試失敗時為 `null` |
+| `error` | 若曾發生生成例外，記錄最後一次的錯誤訊息；否則為 `null` |
+
+**每次執行結尾額外寫入一行總結（`event: "run_summary"`）：**
+
+| 欄位 | 說明 |
+|---|---|
+| `event` | 固定為 `"run_summary"`，用以和逐分鏡紀錄區分 |
+| `total_frames` | 本次執行的分鏡總數 |
+| `succeeded` / `failed` | 成功／失敗的分鏡數 |
+| `elapsed_seconds` | 本次執行總耗時（秒） |
+| `grid_file` | 輸出的 Grid 總覽圖檔名；若全部分鏡失敗則為 `null` |
+
+> 查詢範例（PowerShell）：`Get-Content storyboard/generation_log.jsonl | ConvertFrom-Json | Where-Object { $_.success -eq $false }` 可列出所有失敗紀錄。
 
 > **檔名對接約定：** 每個分鏡會輸出**兩個**檔案 ——
 > `storyboard_panel_XX.jpg`（無標題列的乾淨圖，storyboard-video 的輸入）與
@@ -670,6 +785,7 @@ Grid 排列規則：**由上到下、由左至右**，每列 3 張（3、6、9�
 | 無 Emoji 日誌 | Python 腳本所有 print 輸出不含 Emoji 字元 |
 | JPEG 輸出 | 所有圖片以 JPEG 格式儲存，quality=92 |
 | 檔名對接 | 每個分鏡輸出乾淨圖 `storyboard_panel_XX.jpg`（供 storyboard-video）與含標題圖 `frame_XX_標題.jpg`（供檢視／Grid）；panel 不含標題列 |
+| 生成紀錄留存 | 每次執行以 append 方式寫入 `generation_log.jsonl`（時間、引擎/模型、重試次數、繁中驗證結果、成功與否、輸出檔名），供後續查核與統計，詳見「生成紀錄 Log」章節 |
 
 ---
 
@@ -679,8 +795,8 @@ Grid 排列規則：**由上到下、由左至右**，每列 3 張（3、6、9�
 |---|---|
 | API Key 無效 | 停止並提示使用者重新提供 |
 | 分鏡腳本不存在 | 提示先執行 storyboard-design |
-| 圖片生成 API 失敗 | 印出錯誤訊息，跳過該分鏡，繼續處理其餘分鏡 |
-| 驗證 3 次仍失敗 | 使用第 3 次生成的圖，並在終端機警告 |
+| 圖片生成 API 失敗 | 印出錯誤訊息，跳過該分鏡，繼續處理其餘分鏡；該分鏡於 `generation_log.jsonl` 中記為 `success: false`，`error` 欄位記錄錯誤訊息 |
+| 驗證 3 次仍失敗 | 使用第 3 次生成的圖，並在終端機警告；`generation_log.jsonl` 中該分鏡 `success: false`，`verification_history` 記錄每次嘗試結果 |
 | 字型找不到 | 退回 PIL 預設字型，不中斷流程 |
 | Pillow 未安裝 | 腳本開頭自動提示安裝指令 |
 | `google-genai` 未安裝 | 提示 `pip install google-genai` |
@@ -690,7 +806,7 @@ Grid 排列規則：**由上到下、由左至右**，每列 3 張（3、6、9�
 ## 完成後
 
 輸出完整路徑並詢問使用者：
-> 「分鏡圖卡已生成完畢（使用 {引擎名稱}），個別圖卡與 Grid 總覽圖均儲存於共用 storyboard 資料夾（例如 storyboard/、storyboard001/）。是否需要調整畫風、色調、或重新生成特定分鏡？」
+> 「分鏡圖卡已生成完畢（使用 {引擎名稱}），個別圖卡與 Grid 總覽圖均儲存於共用 storyboard 資料夾（例如 storyboard/、storyboard001/）。本次生成紀錄已附加寫入 `generation_log.jsonl`（含每個分鏡的時間、模型、繁中驗證結果與成功與否），方便日後查核統計。是否需要調整畫風、色調、或重新生成特定分鏡？」
 
 若生成時發現共用資料夾內沒有 `storyboard_style.json`（本技能是以局部判斷邏輯生成），
 額外提醒使用者：
