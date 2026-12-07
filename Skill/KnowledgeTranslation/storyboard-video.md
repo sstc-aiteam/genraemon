@@ -5,14 +5,20 @@ description: |
   以雙引擎策略為每個分鏡生成一段短影片並儲存至工作目錄：優先呼叫地端 MinMax H3
   FastH3（ComfyUI Reference-to-Video 工作流程，對應 `fastH3_ref2va.json`，固定輸出
   Full HD 1920x1080），失敗才 fallback 呼叫 xAI Grok Imagine Video API。
-  傳入 MinMax H3 FastH3 的提示詞一律以本技能內嵌的 H3 Prompt Writing skill／
-  Full-Reference Mode 六段式格式改寫（subject_definitions／summary／retention_analysis／
-  detailed_description／overall_soundscape／non_diegetic_music），不使用外部連結檔案。
-  每段影片預設 6 秒，畫面文字以繁體中文為主，禁用簡體字。
+  地端引擎支援混合參考來源——每個分鏡可依需要參照圖卡／照片、一段參考影片（影片編輯或
+  接續生成）、一段參考音訊（如配樂或音效重用）中的任意組合，依實際參照的種類動態組裝
+  workflow，而不限於單一圖卡。傳入 MinMax H3 FastH3 的提示詞一律以本技能內嵌的
+  H3 Prompt Writing skill／Full-Reference Mode 六段式格式改寫（subject_definitions／
+  summary／retention_analysis／detailed_description／overall_soundscape／
+  non_diegetic_music），依實際參照的 `<Picture N>`／`<Video N>`／`<Audio N>` 標籤撰寫，
+  不使用外部連結檔案。每段影片預設 6 秒（若分鏡有參考影片／音訊，改用其正規化後長度），
+  畫面文字以繁體中文為主，禁用簡體字。
 
   當使用者提到「生成影片」、「分鏡影片」、「storyboard video」、「幫我做影片」、
   「把分鏡做成影片」、「影片生成」，或在分鏡腳本／圖卡輸出後要求影片化時，務必使用此技能。
-  即使使用者只說「做成影片」、「生成影片」也應觸發。
+  即使使用者只說「做成影片」、「生成影片」也應觸發。使用者要求「參照這段影片／這張照片／
+  這段音樂來生成或編修影片」時同樣適用——將該參考媒材納入對應分鏡的 ref_images／ref_video／
+  ref_audio。
 ---
 
 # 分鏡影片生成技能（Storyboard Video Generation Skill）
@@ -24,9 +30,12 @@ description: |
 
 1. **優先**：呼叫地端 MinMax H3 FastH3（透過內網 ComfyUI 伺服器的 Reference-to-Video
    工作流程，對應 `fastH3_ref2va.json`），固定輸出 Full HD（1920x1080，16:9）。
+   每個分鏡依實際擁有的參考媒材（圖卡／照片、參考影片、參考音訊）動態組裝參照節點，
+   詳見「引擎一」。
 2. **備援**：該分鏡的 MinMax H3 呼叫失敗（伺服器無法連線、上傳失敗、執行錯誤、逾時等
    任何例外）時，自動改呼叫 xAI Grok Imagine Video API 生成同一分鏡（解析度依使用者
-   選擇的 480p／720p，與地端引擎固定輸出的 FHD 無關）。
+   選擇的 480p／720p，與地端引擎固定輸出的 FHD 無關）。Grok 不支援參考影片／音訊，
+   細節見「引擎二」。
 3. 切換以**單一分鏡為單位**——某一鏡 MinMax H3 失敗不影響其他鏡，其他鏡仍優先嘗試 MinMax H3。
 
 ---
@@ -34,12 +43,13 @@ description: |
 ## 輸出目錄規則（所有 storyboard 技能共用）
 
 本技能產生的**所有檔案**（`storyboard_video.py`、各分鏡 `storyboard_video_XX.mp4`…）
-以及讀取的輸入圖卡（`storyboard_panel_XX.jpg`），都位於與 storyboard-design 相同的**共用資料夾**內。
+以及讀取的輸入圖卡（`storyboard_panel_XX.jpg`）、參考影片／音訊，都位於與 storyboard-design
+相同的**共用資料夾**內。
 
 - 基底名稱為 `storyboard`；若已存在則以連號尾數區分：`storyboard001`、`storyboard002`、…
 - 本技能屬於**下游技能**，沿用**最新**的既有資料夾（`create_new=False`）。
 - 作法：先解析出共用資料夾，將 `storyboard_video.py` 寫入該資料夾，
-  腳本開頭 `os.chdir()` 至自身所在目錄，之後所有相對路徑（圖卡、影片）都會落在該資料夾內。
+  腳本開頭 `os.chdir()` 至自身所在目錄，之後所有相對路徑（圖卡、參考媒材、影片）都會落在該資料夾內。
 
 ```python
 import re
@@ -71,13 +81,15 @@ def resolve_storyboard_dir(create_new=False):
 | 項目 | 正確值 |
 |---|---|
 | ComfyUI 伺服器 | 讀取環境變數 `MINIMAX_SERVER_ADDRESS`（格式 `IP:Port`，例如 `192.168.x.x:8188`）；未設定時向使用者索取，不寫死於程式碼中 |
-| 使用工作流程 | Reference-to-Video (R2V) **FastH3** 8-step 蒸餾模型（`fasth3_omniref_8step_pruned_int8_convrot.safetensors`），節點結構對應 `fastH3_ref2va.json`；**固定輸出 Full HD（1920x1080，16:9）**，不受 Step 2 的 480p/720p 選項影響（該選項僅套用於 Grok 備援） |
-| 上傳參考圖 | `POST http://{server}/upload/image`（multipart，欄位名 `image`），回傳 `{"name": "..."}` 供 LoadImage 節點使用 |
+| 使用模型 | Reference-to-Video (R2V) **FastH3** 8-step 蒸餾模型（`fasth3_omniref_8step_pruned_int8_convrot.safetensors`）透過 `MiniMaxH3ReferenceToVideo` 節點，節點結構對應 `fastH3_ref2va.json`；**固定輸出 Full HD（1920x1080，16:9）**，不受 Step 2 的 480p/720p 選項影響（該選項僅套用於 Grok 備援） |
+| 參考來源種類 | `MiniMaxH3ReferenceToVideo` 的 optional 輸入支援四種參照，可同時使用任意組合：`ref_images`（圖卡／照片，最多 9 張，`<Picture N>`）、`ref_videos`（參考影片，最多 3 段，每段 2–15 秒／24fps，`<Video N>`）、`ref_video_audios`（對應參考影片自身的聲軌重用，最多 3 段，`<Audio N>`）、`ref_audios`（獨立參考音訊如配樂／音效，最多 3 段，`<Audio N>`）。至少要有一種，也可以全部省略（純文字生成） |
+| 上傳參考檔案 | 一律 `POST http://{server}/upload/image`（multipart，欄位名 `image`），回傳 `{"name": "..."}`。此端點是 ComfyUI 通用的「存入 input/」端點，圖片／影片／音訊檔都走這一條路由（已實測：上傳後的檔名會同時出現在 `LoadImage`、`VHS_LoadVideo`、`LoadAudio` 的下拉選單裡） |
 | 送出端點 | `POST http://{server}/prompt`，body 為 `{"prompt": <workflow graph>, "client_id": ...}`，回傳 `{"prompt_id": "..."}` |
 | 進度／完成 | 以 WebSocket `ws://{server}/ws?clientId=...` 監聽訊息：`type="executing", data.node=None` 代表完成；`type="execution_error"` 代表失敗 |
 | 讀取輸出 | `GET http://{server}/history/{prompt_id}`，逐一 output 找出含 `filename` 的項目（`VHS_VideoCombine` 節點輸出），再以 `GET http://{server}/view?filename=...&subfolder=...&type=...` 下載 |
-| 關鍵節點 ID | Prompt=2、R2V=11、Resolution=20、Duration=17、Seed=129、VideoCombine=135、參考圖 LoadImage=214（唯一的 ref_image_0 插槽） |
-| 參考圖上限 | 本 workflow 僅有 1 個 ref_image_0 插槽，已預先 wiring 完成；**本技能每鏡使用對應的 1 張 `storyboard_panel_XX.jpg`**，無需刪除其他插槽 wiring |
+| 固定節點 ID | Prompt=2、R2V=11、Resolution=20、Duration=17、DurationToLength=19、Seed=129、VideoCombine=135——這些節點每次執行都存在，ID 不變 |
+| 動態參照節點 ID | 依該分鏡實際用到的參照種類，在固定節點之外動態附加：`LoadImage` 節點 id 從 300 起遞增（對應 `ref_images.ref_image_0/1/2…`）、`VHS_LoadVideo` 節點 id 從 400 起遞增（對應 `ref_videos.ref_video_0/1/2`）、`LoadAudio` 節點 id 從 500 起遞增（對應 `ref_audios.ref_audio_0/1/2`）。`ref_video_audios.ref_video_audio_N` 不另建節點，直接接回同編號 `VHS_LoadVideo` 節點的第 3 個輸出（AUDIO） |
+| 節點 11 的參照輸入鍵名 | 這些 optional 輸入在送出的 JSON 裡是**帶點號的扁平鍵**（例如 `"ref_images.ref_image_0"`、`"ref_videos.ref_video_0"`、`"ref_video_audios.ref_video_audio_0"`、`"ref_audios.ref_audio_0"`），不是巢狀物件——照 ComfyUI 的 AUTOGROW 慣例直接寫在 `inputs` dict 裡即可，已實測可正常執行 |
 | 判定失敗 | 連線失敗、上傳失敗、`POST /prompt` 非 200、WebSocket 收到 `execution_error`、或 `/history` 最終狀態為 `error`，一律視為該分鏡 MinMax H3 失敗 -> fallback Grok |
 
 ## 引擎二：xAI Grok Imagine Video API 正確行為（實測確認）
@@ -94,64 +106,76 @@ def resolve_storyboard_dir(create_new=False):
 | 必填 model | `"model": "grok-imagine-video"` |
 | 輪詢 headers | 僅需 `Authorization`，不需 `Content-Type` |
 | 終止狀態 | `"done"` 或 `"expired"`（非 `"failed"`/`"cancelled"`） |
+| 參考影片／音訊 | **不支援**。Grok Imagine Video API 只有 `image` 這一個媒材欄位，沒有影片或音訊參照參數。某分鏡若只有 `ref_video`／`ref_audio` 而沒有圖卡時，fallback 會改用該參考影片的第一幀（ffmpeg 擷取）當作 `image`；若連參考影片都沒有，則退為純文字模式 |
 
 ---
 
 ## MinMax H3 呼叫方式（對齊 generate_minmax_h3_r2v_video.py）
 
-本技能第 6 步 Python 範本中的 MinMax H3 呼叫邏輯（`minimax_upload_image` / `minimax_queue_prompt` /
-`minimax_wait_for_completion` / `minimax_download_outputs`），其端點、node ID、上傳／送出／輪詢／
-下載流程，均對齊 `generate_minmax_h3_r2v_video.py` 的作法：
+本技能第 6 步 Python 範本中的 MinMax H3 呼叫邏輯（`minimax_upload_file` / `minimax_queue_prompt` /
+`minimax_wait_for_completion` / `minimax_download_outputs` / `build_minimax_workflow`），其端點、
+node ID、上傳／送出／輪詢／下載流程，均對齊 `generate_minmax_h3_r2v_video.py` 的作法，並擴充為
+支援動態多重參照：
 
-- 上傳一律用 `POST /upload/image`（ComfyUI 把它當通用「存入 input/」端點使用，圖片走這個路由）。
-- 本 workflow（`fastH3_ref2va.json`）僅有單一 `ref_images.ref_image_0` 插槽且已預先 wiring，
-  只需把上傳後的檔名寫入 LoadImage 節點（214）的 `image` 欄位即可，無需像舊版 R2V Turbo
-  workflow 那樣刪除／補上多個 ref_image_N 插槽。
+- 上傳一律用 `POST /upload/image`（ComfyUI 把它當通用「存入 input/」端點使用，圖片／影片／音訊
+  檔都走這個路由）。
+- `fastH3_ref2va.json` 的基礎圖（固定節點 2/3/4/11/15/17/19/20/30/122/123/124/125/129/131/133/135/
+  217/221）不含任何參照節點；`build_minimax_workflow(scene, uploaded)` 依該分鏡實際的
+  `ref_images` / `ref_video` / `ref_audio` 清單，逐一附加 `LoadImage`（300+）、`VHS_LoadVideo`（400+）、
+  `LoadAudio`（500+）節點，並把對應的扁平鍵（見上表「節點 11 的參照輸入鍵名」）寫進節點 11 的
+  `inputs`。完全沒有參照的分鏡，則不附加任何節點，節點 11 只靠文字 prompt 生成。
 - 送出用 `POST /prompt`（body 含 `prompt` 與 `client_id`），以 WebSocket `ws://{server}/ws?clientId=...`
   監聽 `executing`（`data.node=None` 代表完成）與 `execution_error`。
 - 完成後以 `GET /history/{prompt_id}` 交叉確認 `status.status_str` 不是 `"error"`，
   再逐一掃描 outputs 找出含 `filename` 的項目（來自 `VHS_VideoCombine` 節點 135），以 `GET /view` 下載。
-- 節點 ID 常數（`MM_NODE_PROMPT=2`、`MM_NODE_R2V=11`、`MM_NODE_RESOLUTION=20`、
-  `MM_NODE_DURATION=17`、`MM_NODE_SEED=129`、`MM_NODE_VIDEO_COMBINE=135`、
-  `MM_REF_IMAGE_NODE_0=214`）與 `fastH3_ref2va.json` 匯出檔一致，
-  若地端重新匯出過 workflow，需同步更新這些常數。
 - `MM_NODE_RESOLUTION` 的 `megapixels` 固定寫入 `2`（對應 16:9 下的 Full HD 1920x1080），
   不讀取 Step 2 的 `RESOLUTION` 選項；該選項只給 Grok 備援的 `resolution` 欄位使用。
+- `MM_NODE_DURATION`（節點 17 的 `value`）預設 `6`；若分鏡有參考影片，改用該參考影片正規化後的
+  實際秒數（見 Step 3 的正規化規則），讓生成長度貼近參考影片，而非一律截斷成 6 秒。
 - 每個分鏡使用獨立亂數 seed（見 Step 6 範本的 `MM_NODE_SEED` 用法），避免所有分鏡因共用同一顆
   預設 seed 而畫面雷同。
+- 本 workflow 固定輸出 16:9（1920x1080）；若分鏡的參考影片是其他比例（如直式 9:16），本技能
+  **不會**自動改變輸出比例——那屬於超出本技能預設範圍的客製需求，需另外調整 `ResolutionSelector`
+  節點（20）的 `aspect_ratio`，並在對話中與使用者確認。
 
 ---
 
 ## MinMax H3 提示詞撰寫規則（H3 Prompt Writing skill · Full-Reference Mode，已完整內嵌）
 
 **本節是 `h3-prompt-writing` skill 的 Full-Reference Mode（`references/ref-en.txt`）規則，
-已完整內嵌於本技能，執行時不需另外讀取或連結該 skill 的檔案。**
+已內嵌本技能實際用得到的部分，執行時不需另外讀取或連結該 skill 的檔案。**
 
 傳入 MinMax H3 FastH3（workflow 節點 2 `value`）的提示詞，**一律不得使用 Step 5a 的簡單串接文字**，
 必須依下列六段式格式改寫，寫成 `storyboard_scenes[i]["minimax_prompt"]` 的內嵌字串。
 Grok（Step 5a）則繼續使用簡單串接文字，兩者提示詞內容不同、各自獨立。
 
-### 適用範圍（本技能的簡化條件）
+### 參考標籤與何時使用
 
-由於本技能的 MinMax H3 workflow 每鏡僅 wiring 1 張參考圖（`ref_image_0` = 對應的
-`storyboard_panel_XX.jpg`），且不傳送參考影片／音訊，因此每鏡的六段式提示詞只會用到：
+依該分鏡實際擁有的參照媒材，使用對應標籤；同一分鏡可以同時具備多種：
 
-- `<Picture 1>`：固定指向該分鏡的 `storyboard_panel_XX.jpg`。
-- `<Subject N>`：從畫面構圖／重點動作中萃取的關鍵人物、物件、場景（可有多個）。
-- **不使用** `<Video N>` 與 `<Audio N>`（本技能不傳參考影片／音訊）。
+| 標籤 | 對應媒材 | 使用時機 |
+|---|---|---|
+| `<Picture N>` | 分鏡圖卡／照片（`ref_images`） | 圖卡作為該分鏡影片的第一幀／關鍵幀，或作為構圖／風格參考 |
+| `<Video N>` | 參考影片（`ref_videos`） | 要編輯既有影片（置換場景／物件）、或接續既有影片的動作與運鏡 |
+| `<Audio N>` | 參考音訊（`ref_audios`，或參考影片自身聲軌 `ref_video_audios`） | 要重用或參照既有配樂、音效、環境音 |
+| `<Subject N>` | 從 `<Picture N>`／`<Video N>` 中萃取的人物、物件、場景 | 幾乎每個分鏡都會用到，描述畫面中會被保留或延續的具體內容 |
+
+只有圖卡、沒有參考影片／音訊的分鏡（本技能最常見的情況），沿用既有的單圖卡寫法：只用
+`<Picture 1>` 與 `<Subject N>`，`summary` 預設 `[keyframe completion]`。以下六段式結構、
+撰寫細則、範例皆以此為基礎；有參考影片／音訊的分鏡，額外規則見後面「延伸規則」。
 
 ### 六段式結構與順序
 
 | Section | 內容 |
 |---|---|
-| `subject_definitions` | 定義 `<Subject N>`，每個一行，說明其在 `<Picture 1>` 中的外觀特徵 |
+| `subject_definitions` | 定義每個參照標籤，每個一行，說明其外觀特徵或角色 |
 | `summary` | 一段英文摘要，開頭為方括號任務類型前綴 |
-| `retention_analysis` | 逐一說明每個 `<Subject N>`／`<Picture 1>` 的保留關係 |
-| `detailed_description` | 主體：風格開場句 + `[Shot 1]` 逐鏡描述構圖、動作、鏡頭運動、聲音 |
+| `retention_analysis` | 逐一說明每個參照標籤的保留／重用關係 |
+| `detailed_description` | 主體：風格開場句 + `[Shot 1]` 描述構圖、動作、鏡頭運動、聲音 |
 | `overall_soundscape` | 環境音／音效總覽 |
 | `non_diegetic_music` | 僅觀眾聽得到的配樂描述，無配樂則寫 `N/A` |
 
-### 撰寫細則
+### 撰寫細則（單圖卡情境）
 
 1. **語言**：六段落內文一律英文；畫面上出現的文字（含對白）維持原語言——本技能固定為繁體中文，
    禁用簡體字。
@@ -213,6 +237,54 @@ Water rushes and bubbles as it pours into the cup, with a soft hiss of rising st
 non_diegetic_music:
 N/A
 ```
+
+### 延伸規則：分鏡有參考影片或參考音訊時
+
+以下規則**疊加**在上面的單圖卡規則之上，而非取代——`<Subject N>` 與 `<Picture N>` 的寫法不變，
+只是額外加入 `<Video N>` / `<Audio N>` 的定義與引用。
+
+1. **`subject_definitions`**：
+   - `<Video N> is the source video for [用途], providing [保留的內容：動作／運鏡／節奏結構].`
+   - `<Audio N> is the [reference/reuse] [audio for 用途], containing [聲音內容].`
+   - 參考影片中會被保留／延續的人物、物件、場景仍要另外定義成 `<Subject N>`（引用來源寫
+     `as shown in <Video 1>`），`<Video N>` 本身只代表「整段影片」這個來源，不等同於畫面內容。
+2. **`summary`**：任務類型前綴依實際關係選擇，可用 ` + ` 組合多個（不重複同一類型）：
+
+   | 任務類型 | 使用時機 |
+   |---|---|
+   | `keyframe completion` | 圖片作為具體的第一幀／關鍵幀／最後一幀 |
+   | `reference generation` | 媒材只提供角色／場景／風格／運鏡等生成指引，不是具體幀，也不是被直接剪輯或接續的來源影片 |
+   | `video editing` | 直接修改既有來源影片（如本技能的「置換場景／物件」需求） |
+   | `video continuation` | 從既有來源影片的結尾接續、延伸新內容 |
+   | `audio reuse` | 完整或部分重用同一段音訊訊號 |
+   | `audio reference` | 不直接重用音訊訊號，只參照其音樂風格／音色／節奏 |
+
+   例如置換場景但保留原片動作與運鏡，寫 `[video editing]`；用某段影片的運鏡/節奏當參考但畫面
+   完全重新生成，寫 `[reference generation]`。
+3. **`retention_analysis`**：
+   - 視覺類（`<Subject N>` / `<Picture N>` / `<Video N>`）用 `fully_preserved` /
+     `partially_preserved` / `attribute_transfer` / `weak_reference` 四種標記。
+     `<Video N>` 這一行描述的是整段影片的「構圖／運鏡／節奏結構」保留程度，例如：
+     `<Video 1> (framing, motion and timing structure): partially_preserved - the single take,
+     viewpoint and timing are retained, while the background is replaced.`
+   - 音訊類（`<Audio N>`）改用 `fully_copy` / `partially_copy` / `reference` / `weak_reference`
+     四種標記，例如：
+     `<Audio 1>: reference - the target score follows <Audio 1>'s tempo and instrumentation
+     without copying the original signal.`
+4. **`detailed_description`**：
+   - 若整段分鏡就是在編輯／接續同一支參考影片（最常見情況），**仍只用一個 `[Shot 1]`**（不切新
+     鏡），但在描述動作時間軸時，用自然語句的 `From MM:SS.mmm to MM:SS.mmm, ...` 或
+     `At MM:SS.mmm, ...` 標出各個動作階段——這是在同一鏡之內描述節奏，不是 Section 5.1 規則裡
+     「`[Shot N]` 加時間戳代表新的一次剪輯點」的切鏡時間戳，兩者不要混淆。
+   - 第一次提到 `<Video N>` 時用自然語句帶出其角色，例如 `the shot continues from <Video 1>`
+     或 `the target video is an edited version of <Video 1>`。
+   - `<Audio N>` 在其聲音實際出現或起作用的那一刻引用一次即可，之後可直接用聲音內容描述
+     延續，不必每句重複標籤。
+   - 字數不再套用單圖卡情境的 80–150 字上限，依參考影片／音訊的秒數與資訊量調整，涵蓋
+     場景替換／延續的所有重要變化。
+5. **`overall_soundscape` / `non_diegetic_music`**：若 `<Audio N>` 的重用／參照關係屬於環境音
+   或音效，寫進 `overall_soundscape`；屬於觀眾限定的配樂，寫進 `non_diegetic_music`；同一段
+   `<Audio N>` 若同時提供兩者，兩段都要各自點出對應關係。
 
 ---
 
@@ -281,9 +353,25 @@ except ImportError:
 - 🎨 畫面構圖
 - 🎬 重點動作
 
-同時掃描工作目錄尋找對應圖卡（`storyboard_panel_01.jpg`、`storyboard_panel_02.jpg`…）。
-若圖卡存在，MinMax H3 與 Grok 皆以 image-to-video／reference-to-video 模式提交；
-若不存在，MinMax H3 直接略過改走 Grok，Grok 則以純文字 prompt 模式備援。
+同時掃描工作目錄尋找對應圖卡（`storyboard_panel_01.jpg`、`storyboard_panel_02.jpg`…），
+以及使用者在對話中提供、要讓該分鏡參照的參考影片／參考音訊（使用者直接貼路徑或說「參照
+這段影片／這張照片／這段音樂」時，記到對應分鏡的 `ref_video` / `ref_audio`；沒有特別指定
+分鏡時，預設套用到目前唯一或使用者指明的那個分鏡）。若圖卡存在，MinMax H3 與 Grok 皆以
+image-to-video／reference-to-video 模式提交；若不存在，MinMax H3 仍可只靠參考影片／音訊
+生成，Grok 則視有無可用圖片決定是否擷取參考影片首幀。
+
+**參考影片正規化（有 `ref_video` 的分鏡才需要）**：`ref_videos` 的節點限制是 24fps、2–15 秒。
+上傳前用 ffmpeg 轉成符合限制的檔案，並記下正規化後的實際秒數供 Step 6 設定該分鏡的
+`duration`：
+
+```bash
+# 若來源影片長度 D 秒超過 15 秒，先以 D/15 的倍數加速再轉 24fps；15 秒以內只需轉 24fps。
+ffmpeg -y -i "來源影片" -vf "setpts=PTS/(D/15 大於1時的倍數),fps=24" -an \
+  -c:v libx264 -crf 12 -pix_fmt yuv420p "storyboard_refvideo_XX_norm.mp4"
+```
+
+若同時要重用該參考影片自身的聲軌（`ref_video_reuse_audio`），正規化時保留音軌（去掉 `-an`），
+讓 `VHS_LoadVideo` 的 AUDIO 輸出可以接到 `ref_video_audios`。
 
 ### Step 4：建立共通風格描述（Style Prefix）
 
@@ -331,28 +419,30 @@ minimal UI charts, storyboard panel aesthetic
 固定規則（每個分鏡都加入）：
 ```
 any on-screen text must use Traditional Chinese characters only, no Simplified Chinese,
-16:9 aspect ratio, 6 seconds, smooth animation, clear visual hierarchy
+16:9 aspect ratio, {duration} seconds, smooth animation, clear visual hierarchy
 ```
 
 > 畫面構圖與重點動作保留分鏡腳本的繁體中文原文，不翻譯為英文。
 > 此簡單串接 prompt **僅供 Grok 使用**（填入 `prompt` 欄位），對應到 Python 範本中的
-> `build_text_prompt(scene)`。
+> `build_text_prompt(scene)`。Grok 不支援參考影片／音訊欄位，`{duration}` 用該分鏡的
+> `duration`（預設 6，有參考影片時用其正規化後秒數）。
 
 ### Step 5b：為每個分鏡撰寫 MinMax H3 用的 Ref2VA 提示詞（Full-Reference Mode）
 
 **MinMax H3 不使用 Step 5a 的簡單串接文字。** 依照上方「MinMax H3 提示詞撰寫規則」內嵌章節，
-為每個有對應 `storyboard_panel_XX.jpg` 的分鏡，逐鏡撰寫六段式（`subject_definitions` /
-`summary` / `retention_analysis` / `detailed_description` / `overall_soundscape` /
-`non_diegetic_music`）Ref2VA 提示詞：
+為每個分鏡逐鏡撰寫六段式（`subject_definitions` / `summary` / `retention_analysis` /
+`detailed_description` / `overall_soundscape` / `non_diegetic_music`）Ref2VA 提示詞：
 
-- `<Picture 1>` 固定對應該分鏡的 `storyboard_panel_XX.jpg`。
+- 依該分鏡實際擁有的參照種類（圖卡／參考影片／參考音訊），套用「參考標籤與何時使用」表格
+  選對應標籤；只有圖卡時用基本的單圖卡規則，另有參考影片／音訊時疊加「延伸規則」一節。
 - 從該分鏡的畫面構圖／重點動作原文中萃取 `<Subject N>`（人物、物件、場景），轉譯為具體英文外觀描述。
-- `detailed_description` 開場句帶入 Step 4 的 `STYLE_PREFIX` 語意，`[Shot 1]` 的動作描述須對應
-  該分鏡的重點動作原文語意，畫面文字一律標註繁體中文原文。
+- `detailed_description` 開場句帶入 Step 4 的 `STYLE_PREFIX` 語意（若分鏡是在編輯既有參考影片且
+  要求保留原片視覺風格，開場句改為描述該參考影片本身的實景風格，不套用 `STYLE_PREFIX`），
+  動作描述須對應該分鏡的重點動作原文語意，畫面文字一律標註繁體中文原文。
 - 寫完後的完整六段式文字，整段作為 `storyboard_scenes[i]["minimax_prompt"]` 的字串值
   （Step 6 範本中 `generate_via_minimax_h3()` 會直接把它填入 workflow 節點 2 的 `value`）。
-- 若該分鏡沒有對應的 `storyboard_panel_XX.jpg`（無圖卡），則不需撰寫 `minimax_prompt`
-  （`generate_via_minimax_h3()` 會因找不到圖卡而直接跳過改走 Grok）。
+- 若該分鏡完全沒有圖卡、參考影片、參考音訊，則不需撰寫 `minimax_prompt`，`generate_via_minimax_h3()`
+  仍會嘗試純文字生成（使用 `build_text_prompt(scene)`）。
 
 **輸出改寫結果以便確認：** 每完成一個分鏡的 Full-Reference Mode 改寫，必須在對話中原樣輸出該分鏡
 完整的六段式 `minimax_prompt`（不可省略或截斷），格式如下，讓使用者在進入 Step 6／7 產生
@@ -384,10 +474,12 @@ any on-screen text must use Traditional Chinese characters only, no Simplified C
 - 生成完成後，程式碼檔案 `storyboard_video.py` 不得刪除
 - 每個分鏡的執行邏輯必須是：**先嘗試 `generate_via_minimax_h3()`，例外或回傳失敗時
   才印出 `[RETRY]` 訊息並改呼叫 `generate_via_grok()`**。兩者都失敗才記為該分鏡 `failed`。
-- 每個 `storyboard_scenes` 項目若有對應圖卡，**必須**依 Step 5b 規則填入 `minimax_prompt`
-  （H3 Prompt Writing skill · Full-Reference Mode 六段式文字）；`generate_via_minimax_h3()`
-  一律使用 `scene["minimax_prompt"]` 填入節點 2，**不得**使用 `build_text_prompt(scene)`
-  （後者僅供 Grok 使用）
+- 每個 `storyboard_scenes` 項目若有任何參照媒材（圖卡／參考影片／參考音訊），**必須**依
+  Step 5b 規則填入 `minimax_prompt`（H3 Prompt Writing skill · Full-Reference Mode 六段式文字）；
+  `generate_via_minimax_h3()` 一律使用 `scene["minimax_prompt"]` 填入節點 2，**不得**使用
+  `build_text_prompt(scene)`（後者僅供 Grok 使用）
+- `build_minimax_workflow()` 必須依 `scene["ref_images"]` / `scene["ref_video"]` /
+  `scene["ref_audio"]` 動態附加節點，**不得**假設每個分鏡都恰好有 1 張圖卡
 
 **完整程式碼範本：**
 
@@ -398,12 +490,14 @@ import json
 import time
 import base64
 import random
+import subprocess
 import uuid
 import requests
+import websocket  # websocket-client -- required; Step 1 already confirmed it is installed
 from pathlib import Path
 
 # Switch to the script's own directory (the shared storyboard folder) so all
-# input images and output videos live in the same folder.
+# input images, reference media and output videos live in the same folder.
 os.chdir(Path(__file__).resolve().parent)
 
 # -------------------------------------------------------------------
@@ -412,6 +506,12 @@ os.chdir(Path(__file__).resolve().parent)
 
 # Resolution chosen by user: "480p" (default) or "720p"
 RESOLUTION = "480p"
+
+# Read once here so both engines (MinMax H3's websocket client below and the
+# Grok fallback's GROK_HEADERS below) can use them; MINIMAX_SERVER_ADDRESS is
+# read again where Engine 1 is defined, since it is also used by this file's
+# docstrings/comments at that point.
+XAI_API_KEY = os.environ.get("XAI_API_KEY")
 
 # --- Design system: load storyboard_style.json produced by the storyboard-style
 # skill (single source of truth shared with storyboard-image). Falls back to the
@@ -437,14 +537,17 @@ if not STYLE_PREFIX:
         "storyboard panel aesthetic, non-realistic style, 2D vector art animation"
     )
 
-TEXT_RULE = (
-    "any on-screen text must use Traditional Chinese characters only, no Simplified Chinese, "
-    "16:9 aspect ratio, 6 seconds, smooth animation, clear visual hierarchy"
-)
+
+def text_rule(duration):
+    return (
+        f"any on-screen text must use Traditional Chinese characters only, no Simplified Chinese, "
+        f"16:9 aspect ratio, {duration} seconds, smooth animation, clear visual hierarchy"
+    )
 
 
 def build_text_prompt(scene):
-    return f"{STYLE_PREFIX}, {scene['composition']}, {scene['motion']}, {TEXT_RULE}"
+    duration = scene.get("duration", 6)
+    return f"{STYLE_PREFIX}, {scene['composition']}, {scene['motion']}, {text_rule(duration)}"
 
 
 def load_image_data_uri(path):
@@ -453,16 +556,33 @@ def load_image_data_uri(path):
     return f"data:image/jpeg;base64,{b64}"
 
 
+def extract_first_frame(video_path, out_path):
+    """Used only by the Grok fallback when a scene has a ref_video but no panel image."""
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", video_path, "-frames:v", "1", out_path],
+        check=True, capture_output=True,
+    )
+
+
 # -------------------------------------------------------------------
-# storyboard_scenes is populated from storyboard-design output.
-# Each entry must contain: index, title, composition, motion (used by
-# build_text_prompt() for the Grok fallback), and -- when a matching
-# storyboard_panel_XX.jpg exists -- minimax_prompt: the full six-section
-# Ref2VA prompt (subject_definitions / summary / retention_analysis /
-# detailed_description / overall_soundscape / non_diegetic_music) written
-# per the embedded H3 Prompt Writing skill (Full-Reference Mode) rules.
-# minimax_prompt is used as-is for workflow node 2 and is NOT derived
-# from build_text_prompt() -- the two engines use different prompt formats.
+# storyboard_scenes is populated from storyboard-design output. Each entry
+# must contain: index, title, composition, motion (used by build_text_prompt()
+# for the Grok fallback), duration (seconds, default 6), and any of:
+#   ref_images: list of local image paths (<Picture N>, usually just the one
+#     storyboard_panel_XX.jpg, but can hold more if the user supplied extra
+#     reference images for this scene)
+#   ref_video: local path to the normalized reference video (<Video N>,
+#     24fps, <=15s -- see Step 3)
+#   ref_video_reuse_audio: True to also feed ref_video's own soundtrack into
+#     ref_video_audios (<Audio N> from the same source)
+#   ref_audio: local path to a standalone reference audio file, e.g. music
+#     (<Audio N>)
+# When any of the above is present, minimax_prompt must hold the full six-
+# section Ref2VA prompt (subject_definitions / summary / retention_analysis /
+# detailed_description / overall_soundscape / non_diegetic_music) written per
+# the embedded H3 Prompt Writing skill (Full-Reference Mode) rules.
+# minimax_prompt is used as-is for workflow node 2 and is NOT derived from
+# build_text_prompt() -- the two engines use different prompt formats.
 # -------------------------------------------------------------------
 storyboard_scenes = [
     # populated at generation time from parsed storyboard script
@@ -479,30 +599,32 @@ storyboard_scenes = [
 # MinMax H3 engine for this run (see generate_via_minimax_h3 below).
 MINIMAX_SERVER_ADDRESS = os.environ.get("MINIMAX_SERVER_ADDRESS", "")
 
-# Node IDs from fastH3_ref2va.json -- keep in sync if the exported workflow
-# is regenerated. This workflow runs the FastH3 distilled model
+# Fixed node IDs from fastH3_ref2va.json -- keep in sync if the exported
+# workflow is regenerated. This workflow runs the FastH3 distilled model
 # (fasth3_omniref_8step_pruned_int8_convrot.safetensors) through
 # BlockSparseAttention + ModelAttentionBackend and always targets Full HD
-# (1920x1080, 16:9) via the ResolutionSelector node.
+# (1920x1080, 16:9) via the ResolutionSelector node. It holds no reference
+# nodes of its own -- those are appended per scene by build_minimax_workflow().
 MM_NODE_PROMPT = "2"           # PrimitiveStringMultiline -> inputs.value
 MM_NODE_R2V = "11"             # MiniMaxH3ReferenceToVideo
 MM_NODE_RESOLUTION = "20"      # ResolutionSelector -> inputs.megapixels
 MM_NODE_DURATION = "17"        # PrimitiveFloat (seconds) -> inputs.value
 MM_NODE_SEED = "129"           # RandomNoise -> inputs.noise_seed
 MM_NODE_VIDEO_COMBINE = "135"  # VHS_VideoCombine -> inputs.filename_prefix
-MM_REF_IMAGE_NODE_0 = "214"    # LoadImage wired to ref_images.ref_image_0
+
+# Dynamic reference node ID ranges, one id per item in that category for the
+# scene (e.g. two ref_images -> LoadImage nodes 300 and 301).
+MM_NODE_ID_BASE = {"image": 300, "video": 400, "audio": 500}
 
 # Fixed megapixel target for Full HD (1920x1080) output. The MinMax H3
 # FastH3 engine always generates at this resolution; the user's RESOLUTION
 # choice (480p/720p, see Step 2) only applies to the Grok fallback below.
 MM_MEGAPIXELS_FHD = 2
 
-# Reference-to-Video workflow (fastH3_ref2va.json), embedded so this script
-# has no external file dependency. Node 2's prompt and node 214's image are
-# placeholders overwritten per-scene at runtime. This workflow has only a
-# single reference-image slot (ref_image_0), already wired, so unlike the
-# older R2V Turbo workflow there are no unused ref-image slots to remove.
-MINIMAX_H3_WORKFLOW_JSON = r'''{"2":{"inputs":{"value":"placeholder prompt - overwritten at runtime by scene['minimax_prompt']"},"class_type":"PrimitiveStringMultiline","_meta":{"title":"提示词"}},"3":{"inputs":{"vae_name":"minimax_h3_video_vae_int8_convrot.safetensors"},"class_type":"VAELoader","_meta":{"title":"Load VAE"}},"4":{"inputs":{"vae_name":"minimax_h3_audio_vae_fp32.safetensors"},"class_type":"VAELoader","_meta":{"title":"Load VAE"}},"11":{"inputs":{"prompt":["2",0],"width":["20",0],"height":["20",1],"length":["19",1],"ref_image_size":"match","clip":["15",0],"vae":["3",0],"audio_vae":["4",0],"ref_images.ref_image_0":["214",0]},"class_type":"MiniMaxH3ReferenceToVideo","_meta":{"title":"MiniMax H3 Reference to Video"}},"15":{"inputs":{"clip_name":"qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors","type":"minimax","device":"default"},"class_type":"CLIPLoader","_meta":{"title":"Load CLIP"}},"17":{"inputs":{"value":6},"class_type":"PrimitiveFloat","_meta":{"title":"Float (Duration)"}},"19":{"inputs":{"expression":"max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17","values.a":["17",0]},"class_type":"ComfyMathExpression","_meta":{"title":"Math Expression"}},"20":{"inputs":{"aspect_ratio":"16:9 (Widescreen)","megapixels":2,"multiple":32},"class_type":"ResolutionSelector","_meta":{"title":"Resolution Selector (Size)-1pass"}},"30":{"inputs":{"unet_name":"fasth3_omniref_8step_pruned_int8_convrot.safetensors","weight_dtype":"default"},"class_type":"UNETLoader","_meta":{"title":"Load Diffusion Model"}},"122":{"inputs":{"model":["217",0],"conditioning":["11",0]},"class_type":"BasicGuider","_meta":{"title":"Basic Guider"}},"123":{"inputs":{"sampler_name":"euler"},"class_type":"KSamplerSelect","_meta":{"title":"KSamplerSelect"}},"124":{"inputs":{"scheduler":"simple","steps":8,"denoise":1,"model":["217",0]},"class_type":"BasicScheduler","_meta":{"title":"BasicScheduler"}},"125":{"inputs":{"noise":["129",0],"guider":["122",0],"sampler":["123",0],"sigmas":["124",0],"latent_image":["11",1]},"class_type":"SamplerCustomAdvanced","_meta":{"title":"SamplerCustomAdvanced"}},"129":{"inputs":{"noise_seed":549727985985675},"class_type":"RandomNoise","_meta":{"title":"RandomNoise"}},"131":{"inputs":{"samples":["125",1],"vae":["3",0]},"class_type":"VAEDecode","_meta":{"title":"VAE Decode"}},"133":{"inputs":{"samples":["125",1],"vae":["4",0]},"class_type":"VAEDecodeAudio","_meta":{"title":"VAE Decode Audio"}},"135":{"inputs":{"frame_rate":24,"loop_count":0,"filename_prefix":"minimaxh3","format":"video/h264-mp4","pix_fmt":"yuv420p","crf":19,"save_metadata":true,"trim_to_audio":false,"pingpong":false,"save_output":true,"images":["131",0],"audio":["133",0]},"class_type":"VHS_VideoCombine","_meta":{"title":"Video Combine 🎥🅥🅗🅢"}},"214":{"inputs":{"image":"placeholder.jpg"},"class_type":"LoadImage","_meta":{"title":"Load Image"}},"217":{"inputs":{"selection":"vsa","selection.keep_percent":10,"start_percent":0.2,"end_percent":1,"dense_blocks":"","min_tokens":12288,"extra_tokens":256,"sink_conditioning":"exact_kv_and_rows","verbose":false,"model":["221",0]},"class_type":"BlockSparseAttention","_meta":{"title":"Model Sparse Attention"}},"221":{"inputs":{"attention":"comfy kitchen attention","model":["30",0]},"class_type":"ModelAttentionBackend","_meta":{"title":"Model Attention Backend"}}}'''
+# Base graph (fastH3_ref2va.json) with all reference nodes and reference
+# wiring on node 11 removed -- those are added per scene below. Node 2's
+# prompt is a placeholder overwritten per-scene at runtime.
+MINIMAX_H3_WORKFLOW_JSON = r'''{"2":{"inputs":{"value":"placeholder prompt - overwritten at runtime by scene['minimax_prompt']"},"class_type":"PrimitiveStringMultiline","_meta":{"title":"提示词"}},"3":{"inputs":{"vae_name":"minimax_h3_video_vae_int8_convrot.safetensors"},"class_type":"VAELoader","_meta":{"title":"Load VAE"}},"4":{"inputs":{"vae_name":"minimax_h3_audio_vae_fp32.safetensors"},"class_type":"VAELoader","_meta":{"title":"Load VAE"}},"11":{"inputs":{"prompt":["2",0],"width":["20",0],"height":["20",1],"length":["19",1],"ref_image_size":"match","clip":["15",0],"vae":["3",0],"audio_vae":["4",0]},"class_type":"MiniMaxH3ReferenceToVideo","_meta":{"title":"MiniMax H3 Reference to Video"}},"15":{"inputs":{"clip_name":"qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors","type":"minimax","device":"default"},"class_type":"CLIPLoader","_meta":{"title":"Load CLIP"}},"17":{"inputs":{"value":6},"class_type":"PrimitiveFloat","_meta":{"title":"Float (Duration)"}},"19":{"inputs":{"expression":"max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17","values.a":["17",0]},"class_type":"ComfyMathExpression","_meta":{"title":"Math Expression"}},"20":{"inputs":{"aspect_ratio":"16:9 (Widescreen)","megapixels":2,"multiple":32},"class_type":"ResolutionSelector","_meta":{"title":"Resolution Selector (Size)-1pass"}},"30":{"inputs":{"unet_name":"fasth3_omniref_8step_pruned_int8_convrot.safetensors","weight_dtype":"default"},"class_type":"UNETLoader","_meta":{"title":"Load Diffusion Model"}},"122":{"inputs":{"model":["217",0],"conditioning":["11",0]},"class_type":"BasicGuider","_meta":{"title":"Basic Guider"}},"123":{"inputs":{"sampler_name":"euler"},"class_type":"KSamplerSelect","_meta":{"title":"KSamplerSelect"}},"124":{"inputs":{"scheduler":"simple","steps":8,"denoise":1,"model":["217",0]},"class_type":"BasicScheduler","_meta":{"title":"BasicScheduler"}},"125":{"inputs":{"noise":["129",0],"guider":["122",0],"sampler":["123",0],"sigmas":["124",0],"latent_image":["11",1]},"class_type":"SamplerCustomAdvanced","_meta":{"title":"SamplerCustomAdvanced"}},"129":{"inputs":{"noise_seed":549727985985675},"class_type":"RandomNoise","_meta":{"title":"RandomNoise"}},"131":{"inputs":{"samples":["125",1],"vae":["3",0]},"class_type":"VAEDecode","_meta":{"title":"VAE Decode"}},"133":{"inputs":{"samples":["125",1],"vae":["4",0]},"class_type":"VAEDecodeAudio","_meta":{"title":"VAE Decode Audio"}},"135":{"inputs":{"frame_rate":24,"loop_count":0,"filename_prefix":"minimaxh3","format":"video/h264-mp4","pix_fmt":"yuv420p","crf":19,"save_metadata":true,"trim_to_audio":false,"pingpong":false,"save_output":true,"images":["131",0],"audio":["133",0]},"class_type":"VHS_VideoCombine","_meta":{"title":"Video Combine 🎥🅥🅗🅢"}},"217":{"inputs":{"selection":"vsa","selection.keep_percent":10,"start_percent":0.2,"end_percent":1,"dense_blocks":"","min_tokens":12288,"extra_tokens":256,"sink_conditioning":"exact_kv_and_rows","verbose":false,"model":["221",0]},"class_type":"BlockSparseAttention","_meta":{"title":"Model Sparse Attention"}},"221":{"inputs":{"attention":"comfy kitchen attention","model":["30",0]},"class_type":"ModelAttentionBackend","_meta":{"title":"Model Attention Backend"}}}'''
 
 MINIMAX_H3_WORKFLOW_TEMPLATE = json.loads(MINIMAX_H3_WORKFLOW_JSON)
 
@@ -515,7 +637,9 @@ def _minimax_base_url():
     return f"http://{MINIMAX_SERVER_ADDRESS}"
 
 
-def minimax_upload_image(filepath):
+def minimax_upload_file(filepath):
+    """Uploads any local file (image, video or audio) to the server's input/
+    folder via the shared /upload/image endpoint."""
     if not os.path.isfile(filepath):
         raise ComfyUIError(f"Local file not found: {filepath}")
     with open(filepath, "rb") as f:
@@ -523,13 +647,50 @@ def minimax_upload_image(filepath):
             resp = requests.post(
                 f"{_minimax_base_url()}/upload/image",
                 files={"image": (os.path.basename(filepath), f)},
-                timeout=60,
+                timeout=120,
             )
         except requests.exceptions.RequestException as exc:
             raise ComfyUIError(f"Could not reach MinMax H3 server: {exc}") from exc
     if resp.status_code != 200:
         raise ComfyUIError(f"Upload failed (HTTP {resp.status_code}): {resp.text[:300]}")
     return resp.json()["name"]
+
+
+def build_minimax_workflow(scene):
+    """Deep-copies the reference-free base graph and appends LoadImage /
+    VHS_LoadVideo / LoadAudio nodes for whatever this scene actually
+    references, wiring each onto node 11's flat ref_* keys."""
+    workflow = copy.deepcopy(MINIMAX_H3_WORKFLOW_TEMPLATE)
+    r2v_inputs = workflow[MM_NODE_R2V]["inputs"]
+
+    for i, path in enumerate(scene.get("ref_images") or []):
+        node_id = str(MM_NODE_ID_BASE["image"] + i)
+        server_name = minimax_upload_file(path)
+        workflow[node_id] = {"inputs": {"image": server_name}, "class_type": "LoadImage"}
+        r2v_inputs[f"ref_images.ref_image_{i}"] = [node_id, 0]
+
+    ref_video = scene.get("ref_video")
+    if ref_video:
+        node_id = str(MM_NODE_ID_BASE["video"])
+        server_name = minimax_upload_file(ref_video)
+        workflow[node_id] = {
+            "inputs": {"video": server_name, "force_rate": 24, "custom_width": 0,
+                       "custom_height": 0, "frame_load_cap": 360, "skip_first_frames": 0,
+                       "select_every_nth": 1, "format": "None"},
+            "class_type": "VHS_LoadVideo",
+        }
+        r2v_inputs["ref_videos.ref_video_0"] = [node_id, 0]
+        if scene.get("ref_video_reuse_audio"):
+            r2v_inputs["ref_video_audios.ref_video_audio_0"] = [node_id, 2]
+
+    ref_audio = scene.get("ref_audio")
+    if ref_audio:
+        node_id = str(MM_NODE_ID_BASE["audio"])
+        server_name = minimax_upload_file(ref_audio)
+        workflow[node_id] = {"inputs": {"audio": server_name}, "class_type": "LoadAudio"}
+        r2v_inputs["ref_audios.ref_audio_0"] = [node_id, 0]
+
+    return workflow
 
 
 def minimax_queue_prompt(workflow, client_id):
@@ -589,14 +750,13 @@ def minimax_download_outputs(prompt_id, output_path):
     raise ComfyUIError(f"No output file found in MinMax H3 history for prompt {prompt_id}")
 
 
-def generate_via_minimax_h3(scene, panel_path, output_path):
+def generate_via_minimax_h3(scene, output_path):
     """Try the local MinMax H3 FastH3 engine. Returns True on success, False on any failure."""
     if not MINIMAX_SERVER_ADDRESS:
         print("  [INFO] MinMax H3 skipped (MINIMAX_SERVER_ADDRESS is not set)")
         return False
-    if not panel_path or not os.path.exists(panel_path):
-        print("  [INFO] MinMax H3 skipped (no reference panel image for this scene)")
-        return False
+    if not (scene.get("ref_images") or scene.get("ref_video") or scene.get("ref_audio")):
+        print("  [INFO] MinMax H3 has no reference media for this scene -- generating from text only")
 
     minimax_prompt = scene.get("minimax_prompt")
     if not minimax_prompt:
@@ -604,17 +764,19 @@ def generate_via_minimax_h3(scene, panel_path, output_path):
               "falling back to the plain Grok-style prompt for MinMax H3 too")
         minimax_prompt = build_text_prompt(scene)
 
-    workflow = copy.deepcopy(MINIMAX_H3_WORKFLOW_TEMPLATE)
+    try:
+        workflow = build_minimax_workflow(scene)
+    except ComfyUIError as e:
+        print(f"  [RETRY] MinMax H3 reference upload failed ({e}), falling back to Grok")
+        return False
+
     workflow[MM_NODE_PROMPT]["inputs"]["value"] = minimax_prompt
     workflow[MM_NODE_RESOLUTION]["inputs"]["megapixels"] = MM_MEGAPIXELS_FHD
-    workflow[MM_NODE_DURATION]["inputs"]["value"] = 6
+    workflow[MM_NODE_DURATION]["inputs"]["value"] = scene.get("duration", 6)
     workflow[MM_NODE_SEED]["inputs"]["noise_seed"] = random.randint(0, 2**53 - 1)
     workflow[MM_NODE_VIDEO_COMBINE]["inputs"]["filename_prefix"] = f"storyboard/scene_{scene['index']:02d}"
 
     try:
-        server_filename = minimax_upload_image(panel_path)
-        workflow[MM_REF_IMAGE_NODE_0]["inputs"]["image"] = server_filename
-
         client_id = str(uuid.uuid4())
         ws = websocket.WebSocket()
         try:
@@ -655,21 +817,40 @@ GROK_POLL_HEADERS = {"Authorization": f"Bearer {XAI_API_KEY}"}
 GROK_RESOLUTION_FALLBACK = {"480p": "720p", "720p": "1080p"}
 
 
-def grok_submit_generation(scene, panel_path=None):
+def grok_pick_image(scene):
+    """Grok only supports a single image reference. Prefer the scene's first
+    ref_image; if none, fall back to the first frame of ref_video; otherwise
+    None (text-only). Grok has no video or audio reference input at all."""
+    images = scene.get("ref_images") or []
+    if images and os.path.exists(images[0]):
+        return images[0]
+    ref_video = scene.get("ref_video")
+    if ref_video and os.path.exists(ref_video):
+        frame_path = f"_grok_frame_scene_{scene['index']:02d}.jpg"
+        try:
+            extract_first_frame(ref_video, frame_path)
+            return frame_path
+        except Exception as e:
+            print(f"  [WARN] Could not extract first frame from ref_video for Grok ({e})")
+    return None
+
+
+def grok_submit_generation(scene):
     text_prompt = build_text_prompt(scene)
+    image_path = grok_pick_image(scene)
 
     payload = {
         "model": "grok-imagine-video",
         "prompt": text_prompt,
-        "duration": 6,
+        "duration": scene.get("duration", 6),
         "resolution": RESOLUTION,
     }
 
-    if panel_path and os.path.exists(panel_path):
-        payload["image"] = {"url": load_image_data_uri(panel_path)}
-        print(f"  [INFO] engine=grok image-to-video mode, reference: {panel_path}")
+    if image_path:
+        payload["image"] = {"url": load_image_data_uri(image_path)}
+        print(f"  [INFO] engine=grok image-to-video mode, reference: {image_path}")
     else:
-        print(f"  [INFO] engine=grok text-only mode (no reference image found)")
+        print(f"  [INFO] engine=grok text-only mode (no image or ref_video frame available)")
 
     try:
         resp = requests.post(GROK_SUBMIT_URL, headers=GROK_HEADERS, json=payload, timeout=60)
@@ -738,14 +919,14 @@ def grok_download_video(video_url, output_path):
             f.write(chunk)
 
 
-def generate_via_grok(scene, panel_path, output_path):
+def generate_via_grok(scene, output_path):
     """Fallback engine. Returns True on success, False on failure."""
     if not XAI_API_KEY:
         print("  [FAIL] engine=grok unavailable: XAI_API_KEY is not set")
         return False
 
     try:
-        gen_data = grok_submit_generation(scene, panel_path)
+        gen_data = grok_submit_generation(scene)
         request_id = gen_data.get("request_id") or gen_data.get("id")
 
         if not request_id:
@@ -785,7 +966,6 @@ results = []
 
 for scene in storyboard_scenes:
     idx = scene["index"]
-    panel_path = f"storyboard_panel_{idx:02d}.jpg"
     output_path = f"storyboard_video_{idx:02d}.mp4"
 
     print(f"[START] Scene {idx}: {scene['title']}")
@@ -793,11 +973,11 @@ for scene in storyboard_scenes:
     if scene.get("minimax_prompt"):
         print(f"  [PROMPT] minimax_h3={scene['minimax_prompt'][:100]}...")
 
-    ok = generate_via_minimax_h3(scene, panel_path, output_path)
+    ok = generate_via_minimax_h3(scene, output_path)
     engine_used = "minimax_h3"
 
     if not ok:
-        ok = generate_via_grok(scene, panel_path, output_path)
+        ok = generate_via_grok(scene, output_path)
         engine_used = "grok"
 
     if ok:
@@ -819,21 +999,29 @@ for r in results:
 ### Step 7：填入場景資料並執行
 
 從對話中解析分鏡腳本，填入 `storyboard_scenes` 陣列：每個項目除 `index`／`title`／
-`composition`／`motion`（Grok 用）外，若有對應 `storyboard_panel_XX.jpg`，**必須**
-依 Step 5b 規則另外填入 `minimax_prompt`（H3 Prompt Writing skill · Full-Reference Mode
-六段式文字，逐鏡由你親自撰寫，不可留空或用簡單串接文字代替，且須已在 Step 5b 於對話中
-原樣輸出供使用者確認過）。並依使用者選擇設定 `RESOLUTION`（`"480p"` 或 `"720p"`，
-未指定則保持預設 `"480p"`；此設定僅影響 Grok 備援，地端 MinMax H3 FastH3 一律固定輸出
-Full HD 1920x1080）。`MINIMAX_SERVER_ADDRESS` 一律讀取環境變數，若 Step 1 尚未取得
-使用者提供的地端 ComfyUI 伺服器位址，執行前務必再次詢問使用者並設定該環境變數
-（例如 `export MINIMAX_SERVER_ADDRESS="192.168.x.x:8188"`，或使用者實際的內網位址），
-**不得**在 `storyboard_video.py` 中寫死特定位址；使用者若表示沒有地端伺服器，則保持
-`MINIMAX_SERVER_ADDRESS` 未設定即可，MinMax H3 引擎會自動停用，全部分鏡改用 Grok。
+`composition`／`motion`（Grok 用）外：
+
+- `duration`：預設 `6`；該分鏡有 `ref_video` 時，改用 Step 3 正規化後的實際秒數。
+- `ref_images`：有對應 `storyboard_panel_XX.jpg` 時填入 `[該路徑]`；使用者另外提供多張參考圖時，
+  依序附加到同一個清單（最多 9 張）。
+- `ref_video` / `ref_video_reuse_audio`：使用者要求該分鏡參照某段影片時填入正規化後的本機路徑；
+  `ref_video_reuse_audio` 設為 `True` 才會連同該影片的聲軌一起接進 `ref_video_audios`。
+- `ref_audio`：使用者要求該分鏡參照某段音訊（如配樂）時填入本機路徑。
+- 只要有以上任一項，**必須**依 Step 5b 規則另外填入 `minimax_prompt`（H3 Prompt Writing skill ·
+  Full-Reference Mode 六段式文字，逐鏡由你親自撰寫，不可留空或用簡單串接文字代替，且須已在
+  Step 5b 於對話中原樣輸出供使用者確認過）。
+
+並依使用者選擇設定 `RESOLUTION`（`"480p"` 或 `"720p"`，未指定則保持預設 `"480p"`；此設定僅
+影響 Grok 備援，地端 MinMax H3 FastH3 一律固定輸出 Full HD 1920x1080）。`MINIMAX_SERVER_ADDRESS`
+一律讀取環境變數，若 Step 1 尚未取得使用者提供的地端 ComfyUI 伺服器位址，執行前務必再次詢問
+使用者並設定該環境變數（例如 `export MINIMAX_SERVER_ADDRESS="192.168.x.x:8188"`，或使用者實際
+的內網位址），**不得**在 `storyboard_video.py` 中寫死特定位址；使用者若表示沒有地端伺服器，
+則保持 `MINIMAX_SERVER_ADDRESS` 未設定即可，MinMax H3 引擎會自動停用，全部分鏡改用 Grok。
 
 **同時將 Step 5b 已確認的每鏡 `minimax_prompt`，原樣寫入共用 storyboard 資料夾內的
 `storyboard_video_prompts.md`**（依分鏡順序列出，格式為 `## 分鏡 N｜標題` 接完整六段式文字），
-作為改寫結果的留存紀錄，方便事後複查或重新生成時比對；無 `minimax_prompt` 的分鏡（走純
-Grok）在此檔案中標註「（無圖卡，僅 Grok，無 Ref2VA 改寫）」。
+作為改寫結果的留存紀錄，方便事後複查或重新生成時比對；完全沒有參照媒材的分鏡（純文字生成）
+在此檔案中標註「（無參照媒材，純文字生成）」。
 
 將完整程式碼儲存為**共用 storyboard 資料夾**內的 `storyboard_video.py`，再執行：
 
@@ -855,6 +1043,7 @@ python storyboard/storyboard_video.py
 | `storyboard_video_N.mp4` | 分鏡 N 影片 |
 | `storyboard_video.py` | 保留的程式碼，不自動刪除 |
 | `storyboard_video_prompts.md` | 每鏡 MinMax H3 的完整 Ref2VA 改寫結果（Step 5b 已於對話中確認過），留存供複查 |
+| `storyboard_refvideo_XX_norm.mp4` | 有參考影片的分鏡，正規化（24fps、≤15 秒）後的版本，供複查或重新生成時沿用 |
 
 ---
 
@@ -863,7 +1052,7 @@ python storyboard/storyboard_video.py
 1. **雙引擎優先序**：每個分鏡一律先嘗試地端 MinMax H3，失敗才 fallback 呼叫 Grok；兩者都失敗才記為該分鏡失敗
 2. **無 Emoji 日誌與註解**：Python 程式碼中的所有 `print()` 輸出與註解，一律不得含有 Emoji
 3. **繁體中文強制**：prompt 中明確要求畫面文字使用繁體中文，禁用簡體字
-4. **圖卡優先**：有 `storyboard_panel_XX.jpg` 時，MinMax H3 以 `ref_images.ref_image_0` 頂層 wiring、Grok 以 `"image": {"url": "data:image/jpeg;base64,..."}` 欄位送出；Grok 422 錯誤時自動退為純文字備援。地端 MinMax H3 FastH3 一律輸出 Full HD（1920x1080，16:9），不受使用者 480p/720p 選擇影響，該選擇僅用於 Grok 備援
+4. **參照優先、依種類動態組裝**：有 `ref_images`／`ref_video`／`ref_audio` 時，MinMax H3 依實際擁有的種類動態附加對應節點（見「引擎一」表格）；Grok 只認得單一圖片欄位，優先用第一張 `ref_images`，沒有圖片但有 `ref_video` 時改用其首幀，皆無則純文字備援。地端 MinMax H3 FastH3 一律輸出 Full HD（1920x1080，16:9），不受使用者 480p/720p 選擇影響，該選擇僅用於 Grok 備援
 5. **雙提示詞格式**：MinMax H3 與 Grok 使用不同格式的提示詞——MinMax H3 一律用 H3 Prompt Writing
    skill（Full-Reference Mode，本文件已內嵌完整規則）六段式 `minimax_prompt`，Grok 一律用簡單串接的
    `build_text_prompt()`；兩者不得混用或互相取代
@@ -873,7 +1062,8 @@ python storyboard/storyboard_video.py
 9. **改寫結果必須輸出確認**：經 H3 Prompt Writing · Full-Reference Mode 改寫的 `minimax_prompt`，
    每鏡完成後都要在對話中原樣完整輸出（見 Step 5b），並寫入 `storyboard_video_prompts.md` 留存，
    不得只放進程式碼裡而不展示給使用者確認
-10. **共用資料夾**：所有輸入圖卡與輸出影片、程式碼均存放於共用 storyboard 資料夾（`storyboard`／`storyboardNNN`）內
+10. **共用資料夾**：所有輸入圖卡、參考影片／音訊與輸出影片、程式碼均存放於共用 storyboard 資料夾（`storyboard`／`storyboardNNN`）內
+11. **Grok 無法參照影片／音訊**：只有 MinMax H3 支援 `ref_video`／`ref_audio`；該分鏡若 fallback 到 Grok，實際上只會用到（最多）一張圖片或完全沒有參照，畫面風格與動作可能與地端引擎的結果有明顯落差，必須在完成後向使用者說明
 
 ---
 
@@ -891,3 +1081,8 @@ python storyboard/storyboard_video.py
 > 「分鏡 N 因地端 MinMax H3（FastH3）無法完成（詳見執行日誌的 [RETRY] 訊息），已改用 Grok 生成，
 > 解析度為 {RESOLUTION}（而非地端引擎固定的 Full HD），畫面風格可能也與 MinMax H3 產出的分鏡
 > 略有差異，如需重試地端引擎請確認 ComfyUI 伺服器狀態後重新執行。」
+
+若某分鏡原本有 `ref_video`／`ref_audio` 但最終由 Grok 產生，額外提醒使用者：
+> 「分鏡 N 原本要參照您提供的影片／音訊，但因地端引擎失敗改用 Grok，Grok 不支援參考影片／音訊，
+> 實際只用了（至多）一張畫面作參考，內容可能與您提供的參考媒材有明顯出入，建議確認 ComfyUI
+> 伺服器狀態後重新執行該分鏡。」
