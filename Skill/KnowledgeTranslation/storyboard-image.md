@@ -70,7 +70,7 @@ def resolve_storyboard_dir(create_new=False):
 ```
 優先順序（由高到低）：
 1. 使用者於對話中明確指定引擎（「用 Gemini」或「用 OpenAI」）
-2. 環境變數 GOOGLE_API_KEY 已設定 → 使用 Gemini（預設）
+2. 環境變數 GEMINI_API_KEY（或 GOOGLE_API_KEY）已設定 → 使用 Gemini（預設）
 3. 環境變數 OPENAI_API_KEY 已設定 → 退回 OpenAI
 4. 皆未設定 → 詢問使用者提供任一 API Key
 ```
@@ -78,7 +78,7 @@ def resolve_storyboard_dir(create_new=False):
 若需以 Python 確認環境變數：
 ```python
 import os
-google_key = os.environ.get("GOOGLE_API_KEY", "")
+google_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 openai_key = os.environ.get("OPENAI_API_KEY", "")
 if google_key:
     print("ENGINE=gemini")
@@ -90,7 +90,7 @@ else:
 
 若輸出 `KEY_MISSING`，請求使用者提供，並告知：
 > 「請提供您的 API Key：
-> - **Gemini（預設推薦）**：設定環境變數 `GOOGLE_API_KEY`
+> - **Gemini（預設推薦）**：設定環境變數 `GEMINI_API_KEY`（亦接受 `GOOGLE_API_KEY`）
 > - **OpenAI（備選）**：設定環境變數 `OPENAI_API_KEY`（格式：sk-...）」
 
 ---
@@ -238,14 +238,14 @@ os.chdir(Path(__file__).resolve().parent)
 OUTPUT_DIR = Path(".")
 
 # --- 引擎選擇：優先 Gemini，退回 OpenAI ---
-GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
-if GOOGLE_API_KEY:
+if GEMINI_API_KEY:
     ENGINE = "gemini"
     from google import genai
     from google.genai import types
-    client = genai.Client(api_key=GOOGLE_API_KEY)
+    client = genai.Client(api_key=GEMINI_API_KEY)
     print("[Engine] Using Gemini (gemini-3.1-flash-image)")
 elif OPENAI_API_KEY:
     ENGINE = "openai"
@@ -253,7 +253,7 @@ elif OPENAI_API_KEY:
     client = OpenAI(api_key=OPENAI_API_KEY)
     print("[Engine] Using OpenAI (gpt-image-2)")
 else:
-    print("[Error] No API key found. Set GOOGLE_API_KEY or OPENAI_API_KEY.")
+    print("[Error] No API key found. Set GEMINI_API_KEY or OPENAI_API_KEY.")
     sys.exit(1)
 
 MAX_RETRY = 3
@@ -398,7 +398,9 @@ def build_prompt(scene):
         f"Style notes: image-centric storyboard panel, no narration text, "
         f"if any label or sign appears in the image use Traditional Chinese only, "
         f"keep it to a short title word (2-6 characters), never a descriptive sentence "
-        f"or small-font caption."
+        f"or small-font caption. Panels, screens and HUD elements must show only icons, "
+        f"lines and shapes apart from those few large labels: no tiny text and no "
+        f"text-like filler marks."
     )
     text += build_character_instruction(scene)
     if scene.get("references"):
@@ -542,17 +544,43 @@ def generate_frame(index, title, scene, retry=0):
 
 
 # --- Vision 驗證繁體中文（依引擎分流） ---
-def verify_traditional_chinese(img):
+def encode_jpeg(img):
     buffer = BytesIO()
     img.save(buffer, format="JPEG", quality=90)
-    b64 = base64.b64encode(buffer.getvalue()).decode()
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def zoom_tiles(img):
+    """Four overlapping quadrants at 2x, so that small text becomes readable."""
+    w, h = img.size
+    tw, th = int(w * 0.55), int(h * 0.55)
+    return [
+        img.crop((x, y, x + tw, y + th)).resize((tw * 2, th * 2), Image.LANCZOS)
+        for y in (0, h - th)
+        for x in (0, w - tw)
+    ]
+
+
+def parse_verdict(text):
+    found = re.findall(r"VERDICT\W*(PASS|FAIL)", (text or "").upper())
+    if not found:
+        raise RuntimeError("verifier reply has no VERDICT line")
+    return found[-1] == "PASS"
+
+
+def verify_traditional_chinese(img):
+    images_b64 = [encode_jpeg(i) for i in [img] + zoom_tiles(img)]
 
     verify_prompt = (
-        "Please examine this storyboard image carefully. "
-        "Check if any visible text contains Simplified Chinese characters "
-        "(simplified forms like: 爱 国 说 时 来 对 etc.) or garbled/corrupted text. "
-        "Reply with ONLY one word: PASS if all text is Traditional Chinese or no text present, "
-        "FAIL if Simplified Chinese or garbled text is found."
+        "The first image is a storyboard frame; the other four are zoomed quadrants "
+        "of the same frame. Inspect EVERY piece of text, especially small text on "
+        "panels, screens and HUD elements. List each one as you actually see it. "
+        "Mark it BAD if it is Simplified Chinese, or is garbled: malformed or "
+        "invented characters, meaningless letter sequences, or text-like marks that "
+        "cannot be read. Do not guess what unreadable text was meant to say. "
+        "Text merely cut off at the edge of a zoomed image is not BAD. "
+        "The last line must be exactly VERDICT: FAIL if anything is BAD, otherwise "
+        "VERDICT: PASS."
     )
 
     if ENGINE == "gemini":
@@ -560,17 +588,12 @@ def verify_traditional_chinese(img):
         # text output) instead of a separate text-only model id.
         response = client.models.generate_content(
             model="gemini-3.1-flash-image",
-            contents=[
-                verify_prompt,
-                {
-                    "inline_data": {
-                        "mime_type": "image/jpeg",
-                        "data": b64,
-                    }
-                },
+            contents=[verify_prompt] + [
+                {"inline_data": {"mime_type": "image/jpeg", "data": b64}}
+                for b64 in images_b64
             ],
         )
-        verdict = response.text.strip().upper()
+        verdict = response.text
 
     else:  # openai
         check_response = client.chat.completions.create(
@@ -580,18 +603,32 @@ def verify_traditional_chinese(img):
                     "role": "user",
                     "content": [
                         {"type": "text", "text": verify_prompt},
+                    ] + [
                         {
                             "type": "image_url",
                             "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-                        },
+                        }
+                        for b64 in images_b64
                     ],
                 }
             ],
-            max_tokens=10,
+            max_tokens=1000,
         )
-        verdict = check_response.choices[0].message.content.strip().upper()
+        verdict = check_response.choices[0].message.content
 
-    return verdict == "PASS"
+    return parse_verdict(verdict)
+
+
+def safe_verify(img):
+    """Return True/False, or None if the check itself keeps failing. An API
+    error here must not stop the whole run or force a paid regeneration."""
+    for attempt in range(MAX_RETRY):
+        try:
+            return verify_traditional_chinese(img)
+        except Exception as e:
+            print(f"  [WARN] Verification call failed (attempt {attempt + 1}/{MAX_RETRY}): {e}")
+            time.sleep(2 * (attempt + 1))
+    return None
 
 
 # --- 加入標題列 ---
@@ -657,7 +694,14 @@ def main():
                 continue
 
             print(f"[Frame {idx}] Verifying Traditional Chinese text...")
-            if verify_traditional_chinese(candidate):
+            passed = safe_verify(candidate)
+            if passed is None:
+                print(f"[Frame {idx}] Could not verify. Keeping the image; check it manually.")
+                verification_history.append("UNVERIFIED")
+                last_error = "verification call failed"
+                img = candidate
+                break
+            if passed:
                 print(f"[Frame {idx}] Verification PASSED.")
                 verification_history.append("PASS")
                 img = candidate
@@ -687,7 +731,7 @@ def main():
                 "titled_file": None,
                 "error": last_error,
             })
-            frame_results.append({"index": idx, "success": False})
+            frame_results.append({"index": idx, "status": "failed"})
             continue
 
         # Clean panel (no title bar): this is the file downstream storyboard-video
@@ -720,7 +764,8 @@ def main():
             "titled_file": out_path.name,
             "error": last_error,
         })
-        frame_results.append({"index": idx, "success": True})
+        status = "passed" if verification_history[-1] == "PASS" else "review"
+        frame_results.append({"index": idx, "status": status})
         time.sleep(1)
 
     # 拼接 Grid
@@ -732,17 +777,25 @@ def main():
         grid_img.save(grid_path, format="JPEG", quality=92)
         print(f"[Grid] Saved: {grid_path}")
 
-    succeeded = sum(1 for r in frame_results if r["success"])
+    succeeded = sum(1 for r in frame_results if r["status"] == "passed")
+    review = [r["index"] for r in frame_results if r["status"] == "review"]
+    failed = [r["index"] for r in frame_results if r["status"] == "failed"]
     append_log({
         "run_topic": TOPIC,
         "event": "run_summary",
         "total_frames": total,
         "succeeded": succeeded,
-        "failed": total - succeeded,
+        "needs_review": len(review),
+        "failed": len(failed),
+        "review_frames": review,
+        "failed_frames": failed,
         "elapsed_seconds": round(time.time() - run_started, 1),
         "grid_file": grid_path.name if grid_path else None,
     })
-    print(f"[Done] {succeeded}/{total} frames generated. Output directory: {OUTPUT_DIR.resolve()}")
+    print(f"[Done] {succeeded}/{total} passed, {len(review)} need review, {len(failed)} failed. "
+          f"Output directory: {OUTPUT_DIR.resolve()}")
+    if review:
+        print(f"[Review] Check these frames by eye: {review}")
     print(f"[Log] Generation log appended to: {LOG_PATH.resolve()}")
 
 
@@ -850,8 +903,8 @@ storyboard 資料夾內的 `generation_log.jsonl`——每行一筆 JSON，不�
 | `has_reference` | 該分鏡是否附有場景參考照片（image+text 條件生成） |
 | `has_characters` | 該分鏡是否附有角色/物品一致性基準圖（來自 `character_bible.json`） |
 | `attempts` | 本分鏡實際嘗試次數（含生成失敗與驗證失敗的重試，上限 `MAX_RETRY`=3） |
-| `verification_history` | 每次嘗試的結果列表，依序為 `PASS`／`FAIL`（繁中驗證未通過）／`ERROR`（生成本身失敗） |
-| `success` | 最終是否成功（最後一次嘗試通過繁中驗證），`false` 代表該分鏡被跳過或以失敗圖代替 |
+| `verification_history` | 每次嘗試的結果列表，依序為 `PASS`／`FAIL`（繁中驗證未通過）／`ERROR`（生成本身失敗）／`UNVERIFIED`（驗證呼叫失敗，圖片保留待人工檢查） |
+| `success` | 最終是否成功（最後一次嘗試通過繁中驗證），`false` 代表該分鏡被跳過，或圖片需人工檢查 |
 | `panel_file` | 輸出的乾淨圖卡檔名（`storyboard_panel_XX.jpg`），全部嘗試失敗時為 `null` |
 | `titled_file` | 輸出的含標題圖卡檔名（`frame_XX_標題.jpg`），全部嘗試失敗時為 `null` |
 | `error` | 若曾發生生成例外，記錄最後一次的錯誤訊息；否則為 `null` |
@@ -862,7 +915,8 @@ storyboard 資料夾內的 `generation_log.jsonl`——每行一筆 JSON，不�
 |---|---|
 | `event` | 固定為 `"run_summary"`，用以和逐分鏡紀錄區分 |
 | `total_frames` | 本次執行的分鏡總數 |
-| `succeeded` / `failed` | 成功／失敗的分鏡數 |
+| `succeeded` / `needs_review` / `failed` | 驗證通過／有圖但未通過或無法驗證／沒有產出圖片的分鏡數 |
+| `review_frames` / `failed_frames` | 對應的分鏡編號 |
 | `elapsed_seconds` | 本次執行總耗時（秒） |
 | `grid_file` | 輸出的 Grid 總覽圖檔名；若全部分鏡失敗則為 `null` |
 
@@ -881,14 +935,14 @@ storyboard 資料夾內的 `generation_log.jsonl`——每行一筆 JSON，不�
 |---|---|---|
 | 模型 | `gemini-3.1-flash-image` | `gpt-image-2` |
 | 驗證模型 | `gemini-3.1-flash-image`（Vision） | `gpt-4o`（Vision） |
-| API Key 環境變數 | `GOOGLE_API_KEY` | `OPENAI_API_KEY` |
+| API Key 環境變數 | `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`） | `OPENAI_API_KEY` |
 | Python 套件 | `google-genai` | `openai` |
 | 輸出解析度 | 2K（16:9） | 2K（2048×1152，16:9） |
 | 輸出格式 | JPEG | JPEG |
 | 成本 | 較低 | 較高 |
 
 > 使用者可於對話中指定「用 OpenAI」或「用 Gemini」切換引擎。腳本內以環境變數自動判斷，
-> 優先使用 `GOOGLE_API_KEY`（Gemini），若無則退回 `OPENAI_API_KEY`（OpenAI）。
+> 優先使用 `GEMINI_API_KEY`／`GOOGLE_API_KEY`（Gemini），若無則退回 `OPENAI_API_KEY`（OpenAI）。
 
 ---
 
@@ -902,7 +956,7 @@ storyboard 資料夾內的 `generation_log.jsonl`——每行一筆 JSON，不�
 | 參考照片保真 | 有 `references` 的分鏡以 image+text 條件生成；當設計系統為 `semi_realistic_hud` 家族時，prompt 禁用 `flat`/`cartoon`/`2D vector` 等字眼，避免真實場景被重畫成扁平插畫，確保與參考照片的場景/構圖/物件一致 |
 | 標題不遮圖 | 標題列附加於圖片上方，不覆蓋畫面內容 |
 | 旁白不入圖 | Prompt 明確要求 no narration text，旁白僅存於腳本文字 |
-| 繁體中文驗證 | 每張圖由 Vision 模型判斷，含簡體字或亂碼則重新生成，至多 3 次 |
+| 繁體中文驗證 | 每張圖連同四張放大局部由 Vision 模型逐一檢查文字，含簡體字或亂碼則重新生成，至多 3 次 |
 | 圖以圖為主 | Prompt 強調 image-dominant，僅允許畫面內自然出現的標籤/標示以繁體中文呈現 |
 | 文字以標題為主 | 畫面內文字僅限精簡標題/標籤詞彙（2-6字），字體大且清晰；禁止生成敘述性完整句子或小字體說明文字，詳細描述僅存於分鏡腳本文字 |
 | 無 Emoji 日誌 | Python 腳本所有 print 輸出不含 Emoji 字元 |
@@ -920,6 +974,7 @@ storyboard 資料夾內的 `generation_log.jsonl`——每行一筆 JSON，不�
 | 分鏡腳本不存在 | 提示先執行 storyboard-design |
 | 角色/物品基準圖生成失敗 | 印出警告，該角色/物品不寫入 `character_bible.json`，對應分鏡自動退回純文字 `[CHARACTER]` 描述繼續生成，不中斷流程 |
 | 圖片生成 API 失敗 | 印出錯誤訊息，跳過該分鏡，繼續處理其餘分鏡；該分鏡於 `generation_log.jsonl` 中記為 `success: false`，`error` 欄位記錄錯誤訊息 |
+| 驗證 API 呼叫失敗 | 只重試驗證（不重新生圖）；仍失敗則保留圖片、記為 `UNVERIFIED`，繼續下一個分鏡 |
 | 驗證 3 次仍失敗 | 使用第 3 次生成的圖，並在終端機警告；`generation_log.jsonl` 中該分鏡 `success: false`，`verification_history` 記錄每次嘗試結果 |
 | 字型找不到 | 退回 PIL 預設字型，不中斷流程 |
 | Pillow 未安裝 | 腳本開頭自動提示安裝指令 |

@@ -104,7 +104,9 @@ def ensure_package(pip_spec, import_name, min_version=None):
         return tuple(int(x) for x in v.split(".")[:3] if x.isdigit())
 
     try:
-        installed = importlib.metadata.version(import_name.split(".")[0])
+        # distribution name (e.g. "google-genai"), not the import name ("google.genai")
+        dist_name = pip_spec.split(">")[0].split("=")[0].strip()
+        installed = importlib.metadata.version(dist_name)
     except importlib.metadata.PackageNotFoundError:
         installed = None
 
@@ -124,12 +126,13 @@ try:
     ensure_package("google-genai>=2.25.0", "google.genai", min_version="2.25.0")
     from google import genai
     from google.genai import types
-    if not os.environ.get("GEMINI_API_KEY"):
-        raise RuntimeError("環境變數 GEMINI_API_KEY 未設定")
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError("環境變數 GEMINI_API_KEY（或 GOOGLE_API_KEY）未設定")
     # TTS 模型目前僅在 v1beta 提供；SDK 預設走 v1 會回傳 404，且此預設行為會被使用者
     # 環境中是否設有 GOOGLE_GENAI_API_VERSION 悄悄左右，故在程式碼中明確指定 api_version，
     # 不依賴環境變數。
-    gemini_client = genai.Client(http_options=types.HttpOptions(api_version="v1beta"))
+    gemini_client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1beta"))
     # 以極短文字做一次 smoke test，確認模型可正常呼叫
     _test = gemini_client.interactions.create(
         model=GEMINI_MODEL,
@@ -147,12 +150,18 @@ except Exception as e:
     print(f"[INFO] Gemini TTS unavailable ({e}); falling back to Edge-TTS")
     TTS_ENGINE = "edge"
 
-if TTS_ENGINE == "edge":
+def ensure_edge_tts():
+    """Import edge_tts (install if missing). Needed both at startup and when
+    falling back mid-run."""
+    global edge_tts
     try:
         import edge_tts
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "edge-tts"])
         import edge_tts
+
+if TTS_ENGINE == "edge":
+    ensure_edge_tts()
 
 # 確認 ffmpeg
 result = subprocess.run(["ffmpeg", "-version"], capture_output=True)
@@ -246,6 +255,7 @@ for scene in narrations:
         if TTS_ENGINE == "gemini":
             print(f"[WARN] Gemini TTS failed ({e}); switching ALL scenes to Edge-TTS")
             TTS_ENGINE = "edge"
+            ensure_edge_tts()
             # 重新以 Edge-TTS 生成本段及之前已生成的分鏡，確保整部影片音色一致
             for s in narrations:
                 p = f"narration_{s['index']:02d}.{audio_ext()}"
@@ -360,6 +370,8 @@ for scene in narrations:
 ### Step 7：串接所有已配音分鏡影片（xfade 轉場）
 
 分鏡之間加入 0.3 秒 fade 轉場。
+串接前先將每段統一解析度、幀率（24fps）、pixel format 與 timebase，否則 `xfade` 會報錯
+（地端引擎與 Grok 備援的輸出規格不同）。
 xfade offset = 前段影片累計時長 - 0.3 秒。
 最終輸出 pixel format 為 yuv420p。
 
@@ -390,17 +402,41 @@ else:
 
     filter_parts = []
 
+    # xfade requires identical size, frame rate and timebase on both inputs.
+    # MinMax H3 and Grok clips differ, so normalize every clip first.
+    # Target = largest clip, capped at 1920x1080 for landscape.
+    sizes = []
+    for v in narrated_videos:
+        info = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "quiet", "-print_format", "json",
+            "-show_streams", "-select_streams", "v:0", v
+        ]))["streams"][0]
+        sizes.append((int(info["width"]), int(info["height"])))
+    tw, th = max(sizes, key=lambda s: s[0] * s[1])
+    if tw >= th and (tw > 1920 or th > 1080):
+        tw, th = 1920, 1080
+
+    for i, (w, h) in enumerate(sizes):
+        if abs((w / h) / (tw / th) - 1) < 0.02:
+            # nearly the same aspect ratio: fill and crop a few pixels
+            fit = f"scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}"
+        else:
+            # different aspect ratio: letterbox so nothing is cut off
+            fit = (f"scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+                   f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2")
+        filter_parts.append(f"[{i}:v]{fit},setsar=1,fps=24,format=yuv420p,settb=AVTB[nv{i}]")
+
     # Video xfade chain; also record each clip's start offset on the
     # final timeline so audio can be aligned to the same points.
     video_offsets = [0.0]
     current_offset = 0.0
-    prev_label = "[0:v]"
+    prev_label = "[nv0]"
     for i in range(1, n):
         current_offset += durations[i - 1] - TRANSITION_DUR
         video_offsets.append(current_offset)
         out_label = f"[v{i}]" if i < n - 1 else "[vout]"
         filter_parts.append(
-            f"{prev_label}[{i}:v]xfade=transition=fade:duration={TRANSITION_DUR}:offset={current_offset:.6f}{out_label}"
+            f"{prev_label}[nv{i}]xfade=transition=fade:duration={TRANSITION_DUR}:offset={current_offset:.6f}{out_label}"
         )
         prev_label = out_label
 
@@ -472,7 +508,9 @@ def ensure_package(pip_spec, import_name, min_version=None):
         return tuple(int(x) for x in v.split(".")[:3] if x.isdigit())
 
     try:
-        installed = importlib.metadata.version(import_name.split(".")[0])
+        # distribution name (e.g. "google-genai"), not the import name ("google.genai")
+        dist_name = pip_spec.split(">")[0].split("=")[0].strip()
+        installed = importlib.metadata.version(dist_name)
     except importlib.metadata.PackageNotFoundError:
         installed = None
 
@@ -496,13 +534,14 @@ try:
     from google import genai
     from google.genai import types
 
-    if not os.environ.get("GEMINI_API_KEY"):
-        raise RuntimeError("GEMINI_API_KEY not set")
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY / GOOGLE_API_KEY not set")
     # TTS models are v1beta-only right now; the SDK's v1 default 404s, and
     # whether it resolves to v1beta instead depends on the GOOGLE_GENAI_API_VERSION
     # env var being set in the caller's shell -- set it explicitly so this
     # doesn't silently depend on that.
-    gemini_client = genai.Client(http_options=types.HttpOptions(api_version="v1beta"))
+    gemini_client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1beta"))
     _test = gemini_client.interactions.create(
         model=GEMINI_MODEL,
         input=[{"type": "user_input", "content": [{
@@ -519,12 +558,18 @@ except Exception as e:
     print(f"[INFO] Gemini TTS unavailable ({e}); falling back to Edge-TTS")
     TTS_ENGINE = "edge"
 
-if TTS_ENGINE == "edge":
+def ensure_edge_tts():
+    """Import edge_tts (install if missing). Needed both at startup and when
+    falling back mid-run."""
+    global edge_tts
     try:
         import edge_tts
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "edge-tts"])
         import edge_tts
+
+if TTS_ENGINE == "edge":
+    ensure_edge_tts()
 
 result = subprocess.run(["ffmpeg", "-version"], capture_output=True)
 if result.returncode != 0:
@@ -614,6 +659,7 @@ for scene in narrations:
             raise
         print(f"[WARN] Gemini TTS failed ({e}); switching ALL scenes to Edge-TTS")
         TTS_ENGINE = "edge"
+        ensure_edge_tts()
         for s in narrations:
             p = f"narration_{s['index']:02d}.{audio_ext()}"
             asyncio.run(generate_tts_edge(s["text"], p))
@@ -682,17 +728,41 @@ else:
 
     filter_parts = []
 
+    # xfade requires identical size, frame rate and timebase on both inputs.
+    # MinMax H3 and Grok clips differ, so normalize every clip first.
+    # Target = largest clip, capped at 1920x1080 for landscape.
+    sizes = []
+    for v in narrated_videos:
+        info = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "quiet", "-print_format", "json",
+            "-show_streams", "-select_streams", "v:0", v
+        ]))["streams"][0]
+        sizes.append((int(info["width"]), int(info["height"])))
+    tw, th = max(sizes, key=lambda s: s[0] * s[1])
+    if tw >= th and (tw > 1920 or th > 1080):
+        tw, th = 1920, 1080
+
+    for i, (w, h) in enumerate(sizes):
+        if abs((w / h) / (tw / th) - 1) < 0.02:
+            # nearly the same aspect ratio: fill and crop a few pixels
+            fit = f"scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}"
+        else:
+            # different aspect ratio: letterbox so nothing is cut off
+            fit = (f"scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+                   f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2")
+        filter_parts.append(f"[{i}:v]{fit},setsar=1,fps=24,format=yuv420p,settb=AVTB[nv{i}]")
+
     # Video xfade chain; record each clip's start offset on the final
     # timeline (needed to align audio to the same points below).
     video_offsets = [0.0]
     current_offset = 0.0
-    prev_label = "[0:v]"
+    prev_label = "[nv0]"
     for i in range(1, n):
         current_offset += durations[i - 1] - TRANSITION_DUR
         video_offsets.append(current_offset)
         out_label = f"[v{i}]" if i < n - 1 else "[vout]"
         filter_parts.append(
-            f"{prev_label}[{i}:v]xfade=transition=fade:duration={TRANSITION_DUR}"
+            f"{prev_label}[nv{i}]xfade=transition=fade:duration={TRANSITION_DUR}"
             f":offset={current_offset:.6f}{out_label}"
         )
         prev_label = out_label
@@ -748,7 +818,7 @@ print(f"[DONE] Narrated panels: storyboard_narrated_01.mp4 ~ storyboard_narrated
 ## 輸出原則
 
 1. **無 Emoji 日誌**：所有 print 與程式碼註解一律使用 `[OK]`、`[FAIL]`、`[INFO]`、`[WARN]`、`[DONE]`、`[START]` 等純文字標籤
-2. **Gemini TTS 優先、Edge-TTS 備援**：Step 1 以 smoke test 判斷 Gemini TTS（`gemini-3.8-flash-lite-tts`）是否可用（SDK、`GEMINI_API_KEY`、呼叫成功），可用則全程使用；不可用（或中途失敗）則**全部分鏡**統一改用 Edge-TTS（`zh-TW-HsiaoChenNeural`），不混用兩種引擎於同一支影片
+2. **Gemini TTS 優先、Edge-TTS 備援**：Step 1 以 smoke test 判斷 Gemini TTS（`gemini-3.8-flash-lite-tts`）是否可用（SDK、`GEMINI_API_KEY`（未設定時讀 `GOOGLE_API_KEY`）、呼叫成功），可用則全程使用；不可用（或中途失敗）則**全部分鏡**統一改用 Edge-TTS（`zh-TW-HsiaoChenNeural`），不混用兩種引擎於同一支影片
 3. **自動選聲**：使用 Gemini TTS 時，依「語音對照表」依各分鏡語氣/用途自動挑選合適女聲（`voice`），無明確對應時用預設人聲 `Despina`
 4. **自動標註表演細節**：依 Gemini prompting guide，`style` 欄位描述整段語氣/節奏(pacing)/音量等持續性特質；`gemini_text` 以 `<short pause>`／`<long pause>` 標示停頓，以全大寫標示重音(emphasis)，並視語境插入人聲音效標籤（`<sigh>`、`<laugh>`、`<gasp>` 等 vocal bursts / non-speech sounds），避免使用非人聲音效標籤
 5. **旁白完整**：每段旁白必須在分鏡影片結束前播完；不足時提高速度，絕不截斷

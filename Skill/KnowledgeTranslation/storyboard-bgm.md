@@ -22,7 +22,7 @@ description: |
 
 ## 輸出目錄規則（所有 storyboard 技能共用）
 
-本技能產生的**所有檔案**（`storyboard_bgm.py`、`bgm_segment_XX.wav`、`bgm_raw.wav`、
+本技能產生的**所有檔案**（`storyboard_bgm.py`、`bgm_raw.*`、
 `storyboard_bgm.wav`、`storyboard_final_bgm.mp4`…）以及讀取的輸入影片
 （`storyboard_final.mp4`），都位於與 storyboard-design 相同的**共用資料夾**內。
 
@@ -61,13 +61,13 @@ def resolve_storyboard_dir(create_new=False):
 ### Step 1：確認環境
 
 確認以下兩項：
-1. `GEMINI_API_KEY` 環境變數已設定
+1. `GEMINI_API_KEY` 環境變數已設定（未設定時讀 `GOOGLE_API_KEY`）
 2. `storyboard_final.mp4` 存在於工作目錄（storyboard-narration 的輸出）
 
 若任一項缺失，停止並提示：
 
 ```
-錯誤：GEMINI_API_KEY 環境變數未設定。
+錯誤：GEMINI_API_KEY（或 GOOGLE_API_KEY）環境變數未設定。
 請設定後再執行：export GEMINI_API_KEY="AIza..."
 ```
 
@@ -116,20 +116,11 @@ Suitable as background music for an educational/corporate/documentary video.
 
 ---
 
-### Step 3：計算所需片段數
+### Step 3：確認音樂長度（單次呼叫）
 
-Lyria 3 每次最多生成約 **30 秒**的音樂片段。
-若影片超過 25 秒，需多次呼叫 API 並串接。
-
-```python
-import math
-
-LYRIA_MAX_SECONDS = 30  # 每次生成上限（保守估計）
-
-def calc_segments(video_duration_sec):
-    target = video_duration_sec + 5  # 略長緩衝
-    return math.ceil(target / LYRIA_MAX_SECONDS)
-```
+每支影片只呼叫 Lyria 3 Pro **一次**，整首生成，避免多段各自作曲造成曲風與節奏不連貫。
+目標長度為影片時長 + 5 秒，寫在 Prompt 中。實際長度不一定符合要求：
+過長則裁切，過短則由同一首循環補足，不再追加 API 呼叫。
 
 ---
 
@@ -146,7 +137,6 @@ def calc_segments(video_duration_sec):
 import os
 import sys
 import json
-import math
 import base64
 import subprocess
 import requests
@@ -161,16 +151,15 @@ os.chdir(Path(__file__).resolve().parent)
 # -------------------------------------------------------------------
 # Configuration
 # -------------------------------------------------------------------
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 if not GEMINI_API_KEY:
-    print("[ERROR] GEMINI_API_KEY is not set.")
+    print("[ERROR] GEMINI_API_KEY / GOOGLE_API_KEY is not set.")
     sys.exit(1)
 
 LYRIA_URL = (
     "https://generativelanguage.googleapis.com/v1beta"
     "/models/lyria-3-pro-preview:generateContent"
 )
-LYRIA_MAX_SECONDS = 30  # conservative max per generation call
 
 INPUT_VIDEO = "storyboard_final.mp4"
 BGM_OUTPUT  = "storyboard_bgm.wav"
@@ -188,6 +177,8 @@ Suitable as background music for a video presentation.
 """
 
 BGM_VOLUME = 0.18  # BGM volume relative to narration (0.0 - 1.0)
+FADE_OUT_SECONDS = 3.0  # BGM fades out over the end of the video
+PEAK_LIMIT = 0.85  # about -1.4 dBFS, leaves headroom for AAC encoding
 
 
 # -------------------------------------------------------------------
@@ -208,8 +199,8 @@ def get_duration(path):
     return 0.0
 
 
-def generate_bgm_segment(prompt, segment_index):
-    print(f"  [INFO] Calling Lyria API for segment {segment_index}...")
+def generate_bgm(prompt):
+    print("  [INFO] Calling Lyria API...")
     headers = {
         "x-goog-api-key": GEMINI_API_KEY,
         "Content-Type": "application/json",
@@ -235,53 +226,34 @@ def generate_bgm_segment(prompt, segment_index):
             if mime.startswith("audio/"):
                 audio_bytes = base64.b64decode(inline["data"])
                 ext = mime.split("/")[-1].split(";")[0]
-                seg_path = f"bgm_segment_{segment_index:02d}.{ext}"
-                Path(seg_path).write_bytes(audio_bytes)
-                print(f"  [OK] Segment {segment_index} saved -> {seg_path} ({len(audio_bytes)} bytes)")
-                return seg_path
-    raise RuntimeError(f"No audio found in Lyria response for segment {segment_index}")
+                raw_path = f"bgm_raw.{ext}"
+                Path(raw_path).write_bytes(audio_bytes)
+                print(f"  [OK] Raw BGM saved -> {raw_path} ({len(audio_bytes)} bytes)")
+                return raw_path
+    raise RuntimeError("No audio found in Lyria response")
 
 
-def concat_audio_segments(segment_paths, output_path):
-    if len(segment_paths) == 1:
-        import shutil
-        shutil.copy(segment_paths[0], output_path)
-        print(f"  [INFO] Single segment, copied -> {output_path}")
-        return
-
-    list_file = "bgm_concat_list.txt"
-    with open(list_file, "w", encoding="utf-8") as f:
-        for p in segment_paths:
-            f.write(f"file '{p}'\n")
-
+def fit_audio(input_path, output_path, target_duration):
+    """Trim to target_duration; loop the same track if it is shorter."""
     cmd = [
         "ffmpeg", "-y",
-        "-f", "concat", "-safe", "0",
-        "-i", list_file,
-        "-c", "copy",
-        output_path
-    ]
-    subprocess.run(cmd, check=True, capture_output=True)
-    Path(list_file).unlink(missing_ok=True)
-    print(f"  [OK] Concatenated {len(segment_paths)} segments -> {output_path}")
-
-
-def trim_audio(input_path, output_path, target_duration):
-    cmd = [
-        "ffmpeg", "-y",
+        "-stream_loop", "-1",
         "-i", input_path,
         "-t", str(target_duration),
-        "-c", "copy",
+        "-c:a", "pcm_s16le",
         output_path
     ]
     subprocess.run(cmd, check=True, capture_output=True)
-    print(f"  [OK] Trimmed to {target_duration:.2f}s -> {output_path}")
+    print(f"  [OK] Fitted to {target_duration:.2f}s -> {output_path}")
 
 
 def mix_bgm_into_video(video_path, bgm_path, output_path, bgm_volume, video_duration):
+    fade = min(FADE_OUT_SECONDS, video_duration)
     filter_complex = (
-        f"[1:a]volume={bgm_volume:.4f},apad,atrim=end={video_duration:.6f}[bgm];"
-        f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=3[aout]"
+        f"[1:a]volume={bgm_volume:.4f},apad,atrim=end={video_duration:.6f},"
+        f"afade=t=out:st={video_duration - fade:.6f}:d={fade:.6f}[bgm];"
+        f"[0:a][bgm]amix=inputs=2:duration=first:normalize=0,"
+        f"alimiter=limit={PEAK_LIMIT}:level=disabled[aout]"
     )
     cmd = [
         "ffmpeg", "-y",
@@ -313,31 +285,18 @@ def main():
     print(f"  [INFO] Video duration: {video_duration:.2f}s")
 
     target_bgm_duration = video_duration + 5.0
-    num_segments = math.ceil(target_bgm_duration / LYRIA_MAX_SECONDS)
-    print(f"  [INFO] Target BGM duration: {target_bgm_duration:.2f}s -> {num_segments} segment(s)")
+    print(f"  [INFO] Target BGM duration: {target_bgm_duration:.2f}s")
 
-    # Generate BGM segments
+    # One Lyria call for the whole video, so style and tempo stay consistent
     print("[START] Generating BGM via Lyria API...")
-    segment_paths = []
-    for i in range(1, num_segments + 1):
-        try:
-            seg_path = generate_bgm_segment(MUSIC_PROMPT, i)
-            segment_paths.append(seg_path)
-        except Exception as e:
-            print(f"  [FAIL] Segment {i} failed: {e}")
-            if not segment_paths:
-                print("[ERROR] No segments generated, aborting.")
-                sys.exit(1)
-            print(f"  [INFO] Proceeding with {len(segment_paths)} segment(s)")
-            break
+    try:
+        raw_bgm = generate_bgm(MUSIC_PROMPT)
+    except Exception as e:
+        print(f"[ERROR] BGM generation failed, aborting: {e}")
+        sys.exit(1)
 
-    # Concatenate segments
-    print("[START] Assembling BGM audio...")
-    raw_bgm = "bgm_raw.wav"
-    concat_audio_segments(segment_paths, raw_bgm)
-
-    # Trim to target duration
-    trim_audio(raw_bgm, BGM_OUTPUT, target_bgm_duration)
+    print("[START] Fitting BGM to target length...")
+    fit_audio(raw_bgm, BGM_OUTPUT, target_bgm_duration)
 
     actual_bgm_duration = get_duration(BGM_OUTPUT)
     print(f"  [INFO] Final BGM duration: {actual_bgm_duration:.2f}s")
@@ -415,8 +374,7 @@ pip install requests
 
 | 檔案 | 說明 |
 |---|---|
-| `bgm_segment_01.wav` … | Lyria API 生成的原始片段音檔 |
-| `bgm_raw.wav` | 串接後的完整原始 BGM |
+| `bgm_raw.*` | Lyria API 生成的原始音檔（副檔名依回傳格式） |
 | `storyboard_bgm.wav` | 裁切至目標長度的最終 BGM |
 | `storyboard_final_bgm.mp4` | 含旁白＋背景音樂的最終完整影片（yuv420p） |
 | `storyboard_bgm.py` | 保留的程式碼，不自動刪除 |
@@ -428,7 +386,7 @@ pip install requests
 1. **無人聲**：MUSIC_PROMPT 明確要求 `no vocals`、`no voice`、`no spoken words`，禁止任何人聲元素
 2. **略長於影片**：BGM 目標長度為影片時長 + 5 秒，防止結尾音樂截斷感
 3. **音量平衡**：BGM 以低音量（預設 0.18）混入，不遮蓋旁白，使用 `amix` 保留原始旁白動態
-4. **多段串接**：若影片超過 25 秒，自動拆分為多次 Lyria API 呼叫並串接，確保音樂完整連續
+4. **單次生成**：整支影片只呼叫一次 Lyria；長度不足時以同一首循環補足
 5. **yuv420p**：最終輸出影片視訊流以 `-c:v copy` 保留原始編碼，僅重新編碼音軌
 6. **保留程式碼**：`storyboard_bgm.py` 執行後不刪除
 7. **無 Emoji 日誌**：所有 `print()` 與程式碼註解一律使用純文字標籤
@@ -440,7 +398,7 @@ pip install requests
 
 ### Lyria API 行為
 
-- 每次呼叫生成約 20～30 秒音訊，實際長度依 Prompt 而異
+- `lyria-3-pro-preview` 一次可生成整首曲子，實際長度依 Prompt 而異，不一定等於要求秒數
 - 回傳格式：`candidates[0].content.parts[N].inlineData.mimeType` 為 `audio/wav` 或 `audio/mp3`，`data` 欄位為 base64 編碼
 - 若回傳中無音訊，檢查是否觸發安全過濾（含人聲關鍵詞或不當主題）
 - API 呼叫 timeout 建議設為 180 秒（生成耗時較長）
@@ -448,13 +406,13 @@ pip install requests
 ### ffmpeg 音訊混合
 
 - `amix=inputs=2:duration=first` 確保輸出長度等於影片長度
-- `dropout_transition=3` 讓 BGM 在影片結束前 3 秒淡出，避免硬切
+- 必須保留 `normalize=0`，否則 `amix` 會把旁白音量壓低約 6 dB；`alimiter` 上限 0.85 用於防止疊加與 AAC 編碼後爆音
+- `afade` 讓 BGM 在影片最後 3 秒淡出（`FADE_OUT_SECONDS`），避免硬切；旁白不受影響
 - BGM 以 `apad` 補長至影片長度（當 BGM 生成長度不足時備援）
 
 ### 錯誤處理
 
-- 若某段 Lyria API 呼叫失敗，以已成功的片段繼續（可能音樂略短於目標）
-- 若所有片段均失敗，輸出錯誤訊息並中止，不修改原始影片
+- 若 Lyria API 呼叫失敗，輸出錯誤訊息並中止，不修改原始影片
 - 若 `storyboard_final.mp4` 不存在，明確提示先執行 storyboard-narration 技能
 
 ---

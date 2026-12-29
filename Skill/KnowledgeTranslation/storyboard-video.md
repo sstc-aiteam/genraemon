@@ -105,7 +105,7 @@ def resolve_storyboard_dir(create_new=False):
 | 圖片欄位格式 | 頂層獨立欄位 `"image": {"url": "data:image/jpeg;base64,..."}` ；`prompt` 保持純文字字串 |
 | 必填 model | `"model": "grok-imagine-video"` |
 | 輪詢 headers | 僅需 `Authorization`，不需 `Content-Type` |
-| 終止狀態 | `"done"` 或 `"expired"`（非 `"failed"`/`"cancelled"`） |
+| 終止狀態 | `"done"`、`"failed"`、`"expired"`（後兩者視為失敗，立即停止輪詢） |
 | 參考影片／音訊 | **不支援**。Grok Imagine Video API 只有 `image` 這一個媒材欄位，沒有影片或音訊參照參數。某分鏡若只有 `ref_video`／`ref_audio` 而沒有圖卡時，fallback 會改用該參考影片的第一幀（ffmpeg 擷取）當作 `image`；若連參考影片都沒有，則退為純文字模式 |
 
 ---
@@ -322,6 +322,7 @@ if not XAI_API_KEY:
 try:
     import websocket  # websocket-client
 except ImportError:
+    websocket = None
     print("[WARN] websocket-client not installed (pip install websocket-client). "
           "MinMax H3 engine disabled for this run; all scenes will go straight to Grok.")
 ```
@@ -493,8 +494,12 @@ import random
 import subprocess
 import uuid
 import requests
-import websocket  # websocket-client -- required; Step 1 already confirmed it is installed
 from pathlib import Path
+
+try:
+    import websocket  # websocket-client -- only needed by the MinMax H3 engine
+except ImportError:
+    websocket = None
 
 # Switch to the script's own directory (the shared storyboard folder) so all
 # input images, reference media and output videos live in the same folder.
@@ -752,6 +757,9 @@ def minimax_download_outputs(prompt_id, output_path):
 
 def generate_via_minimax_h3(scene, output_path):
     """Try the local MinMax H3 FastH3 engine. Returns True on success, False on any failure."""
+    if websocket is None:
+        print("  [WARN] MinMax H3 skipped (websocket-client is not installed)")
+        return False
     if not MINIMAX_SERVER_ADDRESS:
         print("  [INFO] MinMax H3 skipped (MINIMAX_SERVER_ADDRESS is not set)")
         return False
@@ -886,8 +894,8 @@ def grok_poll_status(request_id, max_wait=300, interval=5):
 
         if status == "done":
             return data
-        if status == "expired":
-            print(f"  [FAIL] Request expired")
+        if status in ("failed", "expired"):
+            print(f"  [FAIL] Request {status}: {data.get('error', '')}")
             return None
 
         time.sleep(interval)

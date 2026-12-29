@@ -83,6 +83,15 @@ def resolve_storyboard_dir(create_new=False):
 | **有任一分鏡含參考照片** | `semi_realistic_hud` | 全案鎖定「半寫實 HUD 疊加」大方向，不可使用 `flat`／`cartoon`／`2D vector`／`minimal shading` 等字眼，確保有照片的分鏡能保留真實光影與構圖 |
 | **完全沒有參考照片** | 依 Step 2b 主題分類 | 沒有真實照片需要保真，可自由選擇扁平／插畫／資訊圖表等風格家族 |
 
+`semi_realistic_hud` 的風格描述（填入 `art_style.description`，供 Step 5 使用）：
+
+```
+semi-realistic HUD overlay style, preserving real-world lighting, materials and composition,
+with semi-transparent holographic interface elements (detection boxes, panels, labels, soft glows)
+```
+
+`art_style.avoid` 填 `["flat illustration", "cartoon", "2D vector", "minimal shading"]`。
+
 **Step 2b（僅當無參考照片時）：依主題選擇風格家族**
 
 | 主題類型 | art_style 家族 | 風格描述（英文，供 image/video 共用） |
@@ -190,9 +199,15 @@ Do NOT use flat illustration, cartoon, or 2D vector art style.
 
 儲存路徑：`storyboard/storyboard_style.json`（`storyboard/` 替換為實際共用資料夾名稱）。
 
+將以下程式存為**共用 storyboard 資料夾**內的 `storyboard_style_save.py` 再執行；
+`os.chdir()` 確保 JSON 寫在該資料夾內，下游技能才讀得到。
+
 ```python
 import json
+import os
 from pathlib import Path
+
+os.chdir(Path(__file__).resolve().parent)
 
 style_spec = { ... }  # 依上方 Step 2~5 決策組成
 Path("storyboard_style.json").write_text(
